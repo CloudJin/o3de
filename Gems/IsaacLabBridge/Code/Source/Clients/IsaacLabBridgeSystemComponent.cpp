@@ -16,6 +16,10 @@
 #include <AzCore/JSON/writer.h>
 #include <AzCore/Serialization/SerializeContext.h>
 #include <AzCore/Socket/AzSocket.h>
+#include <AzCore/std/string/string.h>
+
+#include <cstdarg>
+#include <cstdio>
 
 namespace IsaacLabBridge
 {
@@ -33,6 +37,50 @@ namespace IsaacLabBridge
         // the listener uses this poll interval, so deactivation joins the thread within one
         // interval instead of blocking on a kernel socket call.
         constexpr AZ::s32 SocketPollMicroseconds = 200000;
+
+        // One liveness heartbeat per 300 polls = one line every ~60 s of idle accepting. Quiet
+        // enough not to spam long-running sessions, still greppable as a liveness marker.
+        constexpr AZ::u32 ListenerHeartbeatPollInterval = 300;
+
+        constexpr const char* LogWindow = "IsaacLabBridge";
+
+        // Diagnostic durability: the launcher runs with stdout redirected to a file, and smoke
+        // runs terminate it with taskkill /F. The C runtime fully buffers redirected stdout,
+        // so the buffered tail - historically exactly the lines showing why the control
+        // channel died - was lost on force-kill. Every listener log line therefore flushes
+        // stdout immediately; at a few lines per second worst case, the cost is negligible.
+        void BridgeLogInfo(const char* format, ...)
+        {
+            char buffer[2048];
+            va_list args;
+            va_start(args, format);
+            azvsnprintf(buffer, AZ_ARRAY_SIZE(buffer), format, args);
+            va_end(args);
+            AZ_Info(LogWindow, "%s", buffer);
+            fflush(stdout);
+        }
+
+        void BridgeLogWarning(const char* format, ...)
+        {
+            char buffer[2048];
+            va_list args;
+            va_start(args, format);
+            azvsnprintf(buffer, AZ_ARRAY_SIZE(buffer), format, args);
+            va_end(args);
+            AZ_Warning(LogWindow, false, "%s", buffer);
+            fflush(stdout);
+        }
+
+        void BridgeLogError(const char* format, ...)
+        {
+            char buffer[2048];
+            va_list args;
+            va_start(args, format);
+            azvsnprintf(buffer, AZ_ARRAY_SIZE(buffer), format, args);
+            va_end(args);
+            AZ_Error(LogWindow, false, "%s", buffer);
+            fflush(stdout);
+        }
     }
 
     AZ_COMPONENT_IMPL(IsaacLabBridgeSystemComponent, "IsaacLabBridgeSystemComponent",
@@ -88,14 +136,14 @@ namespace IsaacLabBridge
 
     void IsaacLabBridgeSystemComponent::Activate()
     {
-        AZ_Printf("IsaacLabBridge", "System component activated");
+        BridgeLogInfo("System component activated");
         IsaacLabBridgeRequestBus::Handler::BusConnect();
         AZ::TickBus::Handler::BusConnect();
 
         if (m_listenerThread.joinable())
         {
             // Should not happen: Activate/Deactivate are paired by the component application.
-            AZ_Error("IsaacLabBridge", false, "Control-channel listener is already running; refusing to start a second thread");
+            BridgeLogError("Control-channel listener is already running; refusing to start a second thread");
             return;
         }
 
@@ -118,7 +166,7 @@ namespace IsaacLabBridge
             // created and closed inside the listener thread, so this join cannot race a close.
             m_stopRequested.store(true);
             m_listenerThread.join();
-            AZ_Info("IsaacLabBridge", "Control-channel listener stopped");
+            BridgeLogInfo("Control-channel listener stopped");
         }
     }
 
@@ -128,30 +176,40 @@ namespace IsaacLabBridge
 
     void IsaacLabBridgeSystemComponent::ListenForControlConnections()
     {
+        BridgeLogInfo("Listener thread starting");
+
         // AzSock requires a matching Startup/Cleanup pair. On Windows WSAStartup is reference
         // counted and the AZ framework may already have called it, so calling it again is safe.
         AZ::s32 result = AZ::AzSock::Startup();
+        BridgeLogInfo("Listener thread: AzSock::Startup returned %d (%s)",
+            result, AZ::AzSock::GetStringForError(result));
         if (AZ::AzSock::SocketErrorOccured(result))
         {
-            AZ_Error("IsaacLabBridge", false, "AzSock::Startup failed: %s", AZ::AzSock::GetStringForError(result));
+            BridgeLogError("AzSock::Startup failed: %s", AZ::AzSock::GetStringForError(result));
             return;
         }
 
         AZSOCKET listenSocket = AZ::AzSock::Socket();
         if (!AZ::AzSock::IsAzSocketValid(listenSocket))
         {
-            AZ_Error("IsaacLabBridge", false, "Failed to create the control-channel listen socket: %s",
-                AZ::AzSock::GetStringForError(static_cast<AZ::s32>(listenSocket)));
+            BridgeLogError("Failed to create the control-channel listen socket: %s (%d)",
+                AZ::AzSock::GetStringForError(static_cast<AZ::s32>(listenSocket)), static_cast<AZ::s32>(listenSocket));
             AZ::AzSock::Cleanup();
             return;
         }
+        BridgeLogInfo("Listener thread: listen socket created, handle %d", static_cast<AZ::s32>(listenSocket));
 
-        AZ::AzSock::SetSocketOption(listenSocket, AZ::AzSock::AzSocketOption::REUSEADDR, true);
+        const AZ::s32 reuseAddrResult = AZ::AzSock::SetSocketOption(listenSocket, AZ::AzSock::AzSocketOption::REUSEADDR, true);
+        if (AZ::AzSock::SocketErrorOccured(reuseAddrResult))
+        {
+            BridgeLogWarning("SetSocketOption(REUSEADDR) failed on the control channel: %s (%d); continuing",
+                AZ::AzSock::GetStringForError(reuseAddrResult), reuseAddrResult);
+        }
 
         AZ::AzSock::AzSocketAddress listenAddress;
         if (!listenAddress.SetAddress(ControlChannelHost, ControlChannelPort))
         {
-            AZ_Error("IsaacLabBridge", false, "Failed to resolve control-channel address %s:%u",
+            BridgeLogError("Failed to resolve control-channel address %s:%u",
                 ControlChannelHost, static_cast<AZ::u32>(ControlChannelPort));
             AZ::AzSock::CloseSocket(listenSocket);
             AZ::AzSock::Cleanup();
@@ -161,8 +219,9 @@ namespace IsaacLabBridge
         result = AZ::AzSock::Bind(listenSocket, listenAddress);
         if (AZ::AzSock::SocketErrorOccured(result))
         {
-            AZ_Error("IsaacLabBridge", false, "Failed to bind the control channel to %s:%u: %s",
-                ControlChannelHost, static_cast<AZ::u32>(ControlChannelPort), AZ::AzSock::GetStringForError(result));
+            BridgeLogError("Failed to bind the control channel to %s:%u: %s (%d)",
+                ControlChannelHost, static_cast<AZ::u32>(ControlChannelPort),
+                AZ::AzSock::GetStringForError(result), result);
             AZ::AzSock::CloseSocket(listenSocket);
             AZ::AzSock::Cleanup();
             return;
@@ -171,24 +230,32 @@ namespace IsaacLabBridge
         result = AZ::AzSock::Listen(listenSocket, 1);
         if (AZ::AzSock::SocketErrorOccured(result))
         {
-            AZ_Error("IsaacLabBridge", false, "Failed to listen on the control channel: %s", AZ::AzSock::GetStringForError(result));
+            BridgeLogError("Failed to listen on the control channel: %s (%d)",
+                AZ::AzSock::GetStringForError(result), result);
             AZ::AzSock::CloseSocket(listenSocket);
             AZ::AzSock::Cleanup();
             return;
         }
 
-        AZ_Info("IsaacLabBridge", "Control channel listening on %s:%u", ControlChannelHost,
+        BridgeLogInfo("Control channel listening on %s:%u", ControlChannelHost,
             static_cast<AZ::u32>(ControlChannelPort));
 
         // P0 limitation: exactly one client connection is served, and after that connection
         // ends the listener exits instead of accepting a new client. Multi-client support and
         // reconnect handling are deferred to P1.
         bool connectionServed = false;
+        AZ::u32 pollCount = 0;
         while (!connectionServed && !m_stopRequested.load())
         {
             const SocketWaitResult waitResult = WaitUntilReadableOrStop(listenSocket);
+            ++pollCount;
             if (waitResult == SocketWaitResult::Timeout)
             {
+                if (pollCount % ListenerHeartbeatPollInterval == 0)
+                {
+                    BridgeLogInfo("listener alive, poll %u (listen socket handle %d)",
+                        pollCount, static_cast<AZ::s32>(listenSocket));
+                }
                 continue;
             }
             if (waitResult != SocketWaitResult::Readable)
@@ -200,12 +267,13 @@ namespace IsaacLabBridge
             AZSOCKET connectionSocket = AZ::AzSock::Accept(listenSocket, peerAddress);
             if (!AZ::AzSock::IsAzSocketValid(connectionSocket))
             {
-                AZ_Error("IsaacLabBridge", false, "Accept failed on the control channel: %s",
-                    AZ::AzSock::GetStringForError(static_cast<AZ::s32>(connectionSocket)));
+                BridgeLogError("Accept failed on the control channel: %s (%d)",
+                    AZ::AzSock::GetStringForError(static_cast<AZ::s32>(connectionSocket)),
+                    static_cast<AZ::s32>(connectionSocket));
                 break;
             }
 
-            AZ_Info("IsaacLabBridge", "Control channel accepted a client connection from %s",
+            BridgeLogInfo("Control channel accepted a client connection from %s",
                 peerAddress.GetAddress().c_str());
             AZ::AzSock::EnableTCPNoDelay(connectionSocket, true);
 
@@ -223,7 +291,7 @@ namespace IsaacLabBridge
             AZ::AzSock::CloseSocket(listenSocket);
         }
         AZ::AzSock::Cleanup();
-        AZ_Info("IsaacLabBridge", "Control-channel listener thread exiting");
+        BridgeLogInfo("Control-channel listener thread exiting");
     }
 
     void IsaacLabBridgeSystemComponent::ServeControlConnection(AZSOCKET connectionSocket)
@@ -238,7 +306,7 @@ namespace IsaacLabBridge
             {
                 if (waitResult == SocketWaitResult::Error)
                 {
-                    AZ_Error("IsaacLabBridge", false, "Control-channel socket poll failed; dropping the connection");
+                    BridgeLogError("Control-channel socket poll failed; dropping the connection");
                 }
                 break;
             }
@@ -246,13 +314,13 @@ namespace IsaacLabBridge
             const AZ::s32 received = AZ::AzSock::Recv(connectionSocket, chunk, static_cast<AZ::s32>(sizeof(chunk)), 0);
             if (received == 0)
             {
-                AZ_Info("IsaacLabBridge", "Control-channel peer disconnected");
+                BridgeLogInfo("Control-channel peer disconnected");
                 break;
             }
             if (AZ::AzSock::SocketErrorOccured(received))
             {
-                AZ_Error("IsaacLabBridge", false, "Control-channel receive failed: %s",
-                    AZ::AzSock::GetStringForError(received));
+                BridgeLogError("Control-channel receive failed: %s (%d)",
+                    AZ::AzSock::GetStringForError(received), received);
                 break;
             }
 
@@ -274,7 +342,7 @@ namespace IsaacLabBridge
                     // The peer requested shutdown (or the reply send failed); close now.
                     AZ::AzSock::Shutdown(connectionSocket, SD_BOTH);
                     AZ::AzSock::CloseSocket(connectionSocket);
-                    AZ_Info("IsaacLabBridge", "Control channel closed after shutdown request");
+                    BridgeLogInfo("Control channel closed after shutdown request");
                     return;
                 }
                 newlinePos = pendingLine.find('\n');
@@ -283,7 +351,7 @@ namespace IsaacLabBridge
 
         AZ::AzSock::Shutdown(connectionSocket, SD_BOTH);
         AZ::AzSock::CloseSocket(connectionSocket);
-        AZ_Info("IsaacLabBridge", "Control-channel connection closed");
+        BridgeLogInfo("Control-channel connection closed");
     }
 
     bool IsaacLabBridgeSystemComponent::HandleControlLine(AZSOCKET connectionSocket, const AZStd::string& line)
@@ -293,7 +361,7 @@ namespace IsaacLabBridge
         if (message.HasParseError() || !message.IsObject())
         {
             // A malformed line is skipped without dropping the connection.
-            AZ_Error("IsaacLabBridge", false, "Discarding malformed control message (%zu bytes, parse error at offset %zu)",
+            BridgeLogError("Discarding malformed control message (%zu bytes, parse error at offset %zu)",
                 line.size(), message.GetErrorOffset());
             return true;
         }
@@ -301,7 +369,7 @@ namespace IsaacLabBridge
         const rapidjson::Value::MemberIterator typeMember = message.FindMember("type");
         if (typeMember == message.MemberEnd() || !typeMember->value.IsString())
         {
-            AZ_Error("IsaacLabBridge", false, "Discarding control message without a string 'type' field (%zu bytes)",
+            BridgeLogError("Discarding control message without a string 'type' field (%zu bytes)",
                 line.size());
             return true;
         }
@@ -313,7 +381,7 @@ namespace IsaacLabBridge
             // Protocol no-echo rule: the Python client does not drain its receive buffer in the
             // steady state, so echoing heartbeat or state_frame messages would fill the socket
             // buffers and wedge the control channel. Consume them silently.
-            AZ_Info("IsaacLabBridge", "Received '%s' control message (%zu bytes); no reply per protocol",
+            BridgeLogInfo("Received '%s' control message (%zu bytes); no reply per protocol",
                 messageType.c_str(), line.size());
             return true;
         }
@@ -326,7 +394,7 @@ namespace IsaacLabBridge
             {
                 clientName = clientMember->value.GetString();
             }
-            AZ_Info("IsaacLabBridge", "Received handshake request from client '%s'", clientName);
+            BridgeLogInfo("Received handshake request from client '%s'", clientName);
 
             AZ::s32 requestedProtocolVersion = SupportedProtocolVersion;
             const rapidjson::Value::MemberIterator versionMember = message.FindMember("protocol_version");
@@ -336,7 +404,7 @@ namespace IsaacLabBridge
             }
             if (requestedProtocolVersion != SupportedProtocolVersion)
             {
-                AZ_Warning("IsaacLabBridge", false, "Handshake requested protocol version %d; this bridge implements %d",
+                BridgeLogWarning("Handshake requested protocol version %d; this bridge implements %d",
                     requestedProtocolVersion, SupportedProtocolVersion);
             }
 
@@ -356,7 +424,7 @@ namespace IsaacLabBridge
             writer.Bool(true);
             writer.EndObject();
 
-            AZ_Info("IsaacLabBridge", "Sending handshake response (protocol_version=%d, server=o3de, accepted=true)",
+            BridgeLogInfo("Sending handshake response (protocol_version=%d, server=o3de, accepted=true)",
                 requestedProtocolVersion);
             AZStd::string response;
             response.assign(buffer.GetString(), buffer.GetSize());
@@ -366,12 +434,12 @@ namespace IsaacLabBridge
 
         if (messageType == "shutdown")
         {
-            AZ_Info("IsaacLabBridge", "Received shutdown request; closing the control channel");
+            BridgeLogInfo("Received shutdown request; closing the control channel");
             return false;
         }
 
         // Unknown control message: echo it back unchanged per the P0 echo-channel contract.
-        AZ_Info("IsaacLabBridge", "Echoing control message of type '%s' (%zu bytes)", messageType.c_str(), line.size());
+        BridgeLogInfo("Echoing control message of type '%s' (%zu bytes)", messageType.c_str(), line.size());
         AZStd::string echo(line);
         echo.push_back('\n');
         return SendControlMessage(connectionSocket, echo);
@@ -386,7 +454,8 @@ namespace IsaacLabBridge
             const AZ::s32 sent = AZ::AzSock::Send(connectionSocket, remainingData, remainingSize, 0);
             if (AZ::AzSock::SocketErrorOccured(sent))
             {
-                AZ_Error("IsaacLabBridge", false, "Control-channel send failed: %s", AZ::AzSock::GetStringForError(sent));
+                BridgeLogError("Control-channel send failed: %s (%d)",
+                    AZ::AzSock::GetStringForError(sent), sent);
                 return false;
             }
             remainingData += sent;
@@ -413,9 +482,12 @@ namespace IsaacLabBridge
         if (m_stopRequested.load())
         {
             // A socket-layer failure during teardown is expected as the connection drops.
+            BridgeLogInfo("Socket layer reported %s (%d) on socket %d during stop; treating as stop request",
+                AZ::AzSock::GetStringForError(result), result, static_cast<AZ::s32>(socket));
             return SocketWaitResult::StopRequested;
         }
-        AZ_Error("IsaacLabBridge", false, "Control-channel socket poll failed: %s", AZ::AzSock::GetStringForError(result));
+        BridgeLogError("Control-channel socket poll failed on socket %d: %s (%d)",
+            static_cast<AZ::s32>(socket), AZ::AzSock::GetStringForError(result), result);
         return SocketWaitResult::Error;
     }
 
