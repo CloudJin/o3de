@@ -17,6 +17,7 @@
 #include <AzCore/std/smart_ptr/unique_ptr.h>
 #include <AzCore/std/string/string.h>
 #include <IsaacLabBridge/IsaacLabBridgeBus.h>
+#include <IsaacLabBridge/InputForwarder.h>
 #include <IsaacLabBridge/RobotStateMapper.h>
 #include <IsaacLabBridge/SceneStateReceiver.h>
 
@@ -86,6 +87,17 @@ namespace IsaacLabBridge
         bool SendControlMessage(AZSOCKET connectionSocket, const AZStd::string& message);
         SocketWaitResult WaitUntilReadableOrStop(AZSOCKET socket);
 
+        // Outbound keyboard shortcuts (InputForwarder queue -> control socket).
+        //
+        // The forwarder's input handler runs on the main thread and only queues serialized
+        // JSON lines; the socket belongs exclusively to the listener thread, which drains
+        // the queue from its existing 200 ms poll loop - FlushQueuedShortcutMessages sends
+        // over the live connection inside ServeControlConnection, and the accept loop's
+        // DropQueuedShortcutMessages discards whatever was queued while no client was
+        // connected, warning once per disconnected episode.
+        bool FlushQueuedShortcutMessages(AZSOCKET connectionSocket);
+        void DropQueuedShortcutMessages();
+
         // Scene loading and state application (main thread, driven by OnTick).
         //
         // The listener thread parses a load_scene message into a SceneLoadRequest and parks
@@ -99,6 +111,13 @@ namespace IsaacLabBridge
 
         AZStd::thread m_listenerThread;
         AZStd::atomic_bool m_stopRequested{ false };
+
+        InputForwarder m_inputForwarder; //!< Captures the P/R shortcuts (main thread) and queues outbound messages.
+
+        //! Listener-thread-only guard for the no-client drop warning: warns on the first
+        //! drop of a disconnected episode and re-arms when the next client connects, so a
+        //! held key cannot flood the log.
+        bool m_shortcutDropWarned = false;
 
         //! Set by the listener thread when a scene_reset control message arrives; consumed
         //! by the main thread in ReadAndApplyState, because the sequence gate it clears is

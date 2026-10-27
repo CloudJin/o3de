@@ -6,6 +6,7 @@
 
 set(FILES
     Source/BridgeLogging.h
+    Source/InputForwarder.cpp
     Source/IsaacLabBridgeModuleInterface.cpp
     Source/IsaacLabBridgeModuleInterface.h
     Source/RobotStateMapper.cpp

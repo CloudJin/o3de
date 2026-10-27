@@ -261,6 +261,12 @@ namespace IsaacLabBridge
         IsaacLabBridgeRequestBus::Handler::BusConnect();
         AZ::TickBus::Handler::BusConnect();
 
+        // P1.5: listen for the P/R viewport shortcuts on the same input notification
+        // bus the DefaultLevel fly camera uses. The forwarder only queues outbound
+        // JSON lines; the listener thread drains the queue and owns every socket.
+        m_inputForwarder.Activate();
+        BridgeLogInfo("Keyboard shortcut forwarder active (P toggles pause, R requests reset)");
+
         if (m_listenerThread.joinable())
         {
             // Should not happen: Activate/Deactivate are paired by the component application.
@@ -277,6 +283,10 @@ namespace IsaacLabBridge
 
     void IsaacLabBridgeSystemComponent::Deactivate()
     {
+        // Stop capturing input first: no new outbound messages may be queued after this
+        // point, so the listener thread below drains at most what was already queued.
+        m_inputForwarder.Deactivate();
+
         AZ::TickBus::Handler::BusDisconnect();
         IsaacLabBridgeRequestBus::Handler::BusDisconnect();
 
@@ -455,6 +465,12 @@ namespace IsaacLabBridge
             ++pollCount;
             if (waitResult == SocketWaitResult::Timeout)
             {
+                // No client is connected while the accept loop idles: any shortcut key
+                // pressed in the meantime cannot be delivered, so drop the queued
+                // messages (warning once per disconnected episode) instead of letting
+                // the queue grow without bound.
+                DropQueuedShortcutMessages();
+
                 if (pollCount % ListenerHeartbeatPollInterval == 0)
                 {
                     BridgeLogInfo("listener alive, poll %u (listen socket handle %d)",
@@ -480,6 +496,11 @@ namespace IsaacLabBridge
             BridgeLogInfo("Control channel accepted a client connection from %s",
                 peerAddress.GetAddress().c_str());
             AZ::AzSock::EnableTCPNoDelay(connectionSocket, true);
+
+            // A new connection opens a fresh drop-warning episode: a shortcut pressed
+            // while this client is away (and dropped with one warning) warns again if
+            // the next client also goes away before the key press is delivered.
+            m_shortcutDropWarned = false;
 
             ServeControlConnection(connectionSocket);
 
@@ -511,6 +532,14 @@ namespace IsaacLabBridge
                 // An idle control connection is normal: the Python client only speaks when a
                 // heartbeat (every 2 s) or a real message is due, so idle polls must keep
                 // waiting. Only an error, a stop request, or a peer disconnect ends the session.
+                //
+                // The same idle poll is the outbound pump: shortcut keys pressed on the
+                // main thread land in the forwarder's queue, and only this thread (the
+                // socket's owner) may send them. A failed send drops the connection.
+                if (!FlushQueuedShortcutMessages(connectionSocket))
+                {
+                    break;
+                }
                 continue;
             }
             if (waitResult != SocketWaitResult::Readable)
@@ -699,6 +728,49 @@ namespace IsaacLabBridge
             remainingSize -= sent;
         }
         return true;
+    }
+
+    bool IsaacLabBridgeSystemComponent::FlushQueuedShortcutMessages(AZSOCKET connectionSocket)
+    {
+        if (!m_inputForwarder.HasQueuedMessages())
+        {
+            return true;
+        }
+
+        // Drain first, then send: the queue is released immediately so the main thread
+        // can keep queueing while these lines go out in press order.
+        const AZStd::vector<AZStd::string> messages = m_inputForwarder.DrainQueuedMessages();
+        for (const AZStd::string& message : messages)
+        {
+            BridgeLogInfo("Forwarding keyboard shortcut to the control-channel client: %s", message.c_str());
+            AZStd::string line(message);
+            line.push_back('\n');
+            if (!SendControlMessage(connectionSocket, line))
+            {
+                return false;
+            }
+        }
+        return true;
+    }
+
+    void IsaacLabBridgeSystemComponent::DropQueuedShortcutMessages()
+    {
+        if (!m_inputForwarder.HasQueuedMessages())
+        {
+            return;
+        }
+
+        const AZStd::vector<AZStd::string> messages = m_inputForwarder.DrainQueuedMessages();
+
+        // Warn once per disconnected episode (the flag re-arms when a client connects):
+        // a held or repeated key while disconnected must not flood the log.
+        if (m_shortcutDropWarned)
+        {
+            return;
+        }
+        m_shortcutDropWarned = true;
+        BridgeLogWarning("Keyboard shortcut(s) pressed with no control-channel client connected; %zu message(s) dropped",
+            messages.size());
     }
 
     IsaacLabBridgeSystemComponent::SocketWaitResult IsaacLabBridgeSystemComponent::WaitUntilReadableOrStop(AZSOCKET socket)
