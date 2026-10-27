@@ -98,7 +98,8 @@
         "Gems/Vegetation",
         "Gems/VideoPlaybackFramework",
         "Gems/VirtualGamepad",
-        "Gems/WhiteBox"
+        "Gems/WhiteBox",
+        "Gems/IsaacLabBridge"
     ],
     "gem_names": [
         "Atom_Bootstrap",

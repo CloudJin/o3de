@@ -1,0 +1,18 @@
+{
+    "Amazon": {
+        "AssetProcessor": {
+            "Settings": {
+                "ScanFolder IsaacLabBridge/Assets": {
+                    "watch": "@GEMROOT:IsaacLabBridge@/Assets",
+                    "recursive": 1,
+                    "order": 101
+                },
+                "ScanFolder IsaacLabBridge/Registry": {
+                    "watch": "@GEMROOT:IsaacLabBridge@/Registry",
+                    "recursive": 1,
+                    "order": 102
+                }
+            }
+        }
+    }
+}
