@@ -302,6 +302,13 @@ namespace IsaacLabBridge
         while (!m_stopRequested.load())
         {
             const SocketWaitResult waitResult = WaitUntilReadableOrStop(connectionSocket);
+            if (waitResult == SocketWaitResult::Timeout)
+            {
+                // An idle control connection is normal: the Python client only speaks when a
+                // heartbeat (every 2 s) or a real message is due, so idle polls must keep
+                // waiting. Only an error, a stop request, or a peer disconnect ends the session.
+                continue;
+            }
             if (waitResult != SocketWaitResult::Readable)
             {
                 if (waitResult == SocketWaitResult::Error)
