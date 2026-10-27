@@ -64,6 +64,13 @@ namespace IsaacLabBridge
         // camera keys, auto-repeat, releases) is filtered out before it reaches
         // OnInputChannelEventFiltered. This mirrors the fly camera's listener, which
         // receives every event but ignores all but its own bindings.
+        //
+        // NOTE (P1 known issue): in the GameLauncher this listener receives no events even
+        // at debug priority with the filter removed, while the DefaultLevel fly camera on
+        // the same InputChannelNotificationBus works. The delivery gap is engine-level
+        // (input context capture or launcher input plumbing), not this filter; see the
+        // Task 1.5 record in docs/plans/2026-10-27-o3de-visualizer-renderer.md before
+        // touching this.
         AZStd::shared_ptr<AzFramework::InputChannelEventFilterInclusionList> filter =
             AZStd::make_shared<AzFramework::InputChannelEventFilterInclusionList>();
         filter->IncludeChannelName(AzFramework::InputDeviceKeyboard::Key::AlphanumericP.GetNameCrc32());
