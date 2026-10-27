@@ -5,8 +5,11 @@
 #
 
 set(FILES
+    Source/BridgeLogging.h
     Source/IsaacLabBridgeModuleInterface.cpp
     Source/IsaacLabBridgeModuleInterface.h
+    Source/RobotStateMapper.cpp
+    Source/SceneStateReceiver.cpp
     Source/Clients/IsaacLabBridgeSystemComponent.cpp
     Source/Clients/IsaacLabBridgeSystemComponent.h
 )

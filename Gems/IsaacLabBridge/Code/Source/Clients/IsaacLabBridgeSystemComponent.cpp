@@ -10,16 +10,16 @@
 
 #include <IsaacLabBridge/IsaacLabBridgeTypeIds.h>
 
+#include "BridgeLogging.h"
+
 #include <AzCore/Debug/Trace.h>
 #include <AzCore/JSON/document.h>
 #include <AzCore/JSON/stringbuffer.h>
 #include <AzCore/JSON/writer.h>
 #include <AzCore/Serialization/SerializeContext.h>
 #include <AzCore/Socket/AzSocket.h>
+#include <AzCore/std/parallel/lock.h>
 #include <AzCore/std/string/string.h>
-
-#include <cstdarg>
-#include <cstdio>
 
 namespace IsaacLabBridge
 {
@@ -42,44 +42,165 @@ namespace IsaacLabBridge
         // enough not to spam long-running sessions, still greppable as a liveness marker.
         constexpr AZ::u32 ListenerHeartbeatPollInterval = 300;
 
-        constexpr const char* LogWindow = "IsaacLabBridge";
-
-        // Diagnostic durability: the launcher runs with stdout redirected to a file, and smoke
-        // runs terminate it with taskkill /F. The C runtime fully buffers redirected stdout,
-        // so the buffered tail - historically exactly the lines showing why the control
-        // channel died - was lost on force-kill. Every listener log line therefore flushes
-        // stdout immediately; at a few lines per second worst case, the cost is negligible.
-        void BridgeLogInfo(const char* format, ...)
+        // load_scene parsing (listener thread). The ids arrive pre-assigned in ascending
+        // canonical-name order, so no sorting and no id logic happens here - the message is
+        // consumed exactly as the Python side computed it. Any schema violation drops the
+        // whole message - a scene is applied atomically or not at all - with one log line
+        // naming the fault.
+        bool ReadFloatTriple(const rapidjson::Value& owner, const char* key, float outValues[3])
         {
-            char buffer[2048];
-            va_list args;
-            va_start(args, format);
-            azvsnprintf(buffer, AZ_ARRAY_SIZE(buffer), format, args);
-            va_end(args);
-            AZ_Info(LogWindow, "%s", buffer);
-            fflush(stdout);
+            const rapidjson::Value::ConstMemberIterator member = owner.FindMember(key);
+            if (member == owner.MemberEnd() || !member->value.IsArray() || member->value.Size() != 3)
+            {
+                return false;
+            }
+            for (rapidjson::SizeType index = 0; index < 3; ++index)
+            {
+                if (!member->value[index].IsNumber())
+                {
+                    return false;
+                }
+                outValues[index] = member->value[index].GetFloat();
+            }
+            return true;
         }
 
-        void BridgeLogWarning(const char* format, ...)
+        bool ParseSceneObjectSpec(const rapidjson::Value& value, bool isStatic, SceneObjectSpec& outSpec)
         {
-            char buffer[2048];
-            va_list args;
-            va_start(args, format);
-            azvsnprintf(buffer, AZ_ARRAY_SIZE(buffer), format, args);
-            va_end(args);
-            AZ_Warning(LogWindow, false, "%s", buffer);
-            fflush(stdout);
+            if (!value.IsObject())
+            {
+                return false;
+            }
+
+            const rapidjson::Value::ConstMemberIterator nameMember = value.FindMember("name");
+            if (nameMember == value.MemberEnd() || !nameMember->value.IsString())
+            {
+                return false;
+            }
+            outSpec.name.assign(nameMember->value.GetString(), nameMember->value.GetStringLength());
+            outSpec.isStatic = isStatic;
+
+            if (!isStatic)
+            {
+                // Objects are state-driven: kind and the pre-assigned id are mandatory.
+                const rapidjson::Value::ConstMemberIterator kindMember = value.FindMember("kind");
+                if (kindMember == value.MemberEnd() || !kindMember->value.IsString())
+                {
+                    return false;
+                }
+                outSpec.kind.assign(kindMember->value.GetString(), kindMember->value.GetStringLength());
+
+                const rapidjson::Value::ConstMemberIterator idMember = value.FindMember("id");
+                if (idMember == value.MemberEnd() || !idMember->value.IsInt())
+                {
+                    return false;
+                }
+                outSpec.id = idMember->value.GetInt();
+            }
+
+            const rapidjson::Value::ConstMemberIterator shapeMember = value.FindMember("shape");
+            if (shapeMember == value.MemberEnd() || !shapeMember->value.IsString())
+            {
+                return false;
+            }
+            outSpec.shape.assign(shapeMember->value.GetString(), shapeMember->value.GetStringLength());
+
+            if (!ReadFloatTriple(value, "size", outSpec.size) || !ReadFloatTriple(value, "color", outSpec.color))
+            {
+                return false;
+            }
+            if (isStatic && !ReadFloatTriple(value, "position", outSpec.position))
+            {
+                return false;
+            }
+            return true;
         }
 
-        void BridgeLogError(const char* format, ...)
+        AZStd::unique_ptr<SceneLoadRequest> ParseLoadSceneMessage(const rapidjson::Document& message)
         {
-            char buffer[2048];
-            va_list args;
-            va_start(args, format);
-            azvsnprintf(buffer, AZ_ARRAY_SIZE(buffer), format, args);
-            va_end(args);
-            AZ_Error(LogWindow, false, "%s", buffer);
-            fflush(stdout);
+            AZStd::unique_ptr<SceneLoadRequest> request(new SceneLoadRequest());
+
+            const rapidjson::Value::ConstMemberIterator sceneIdMember = message.FindMember("scene_id");
+            if (sceneIdMember != message.MemberEnd() && sceneIdMember->value.IsString())
+            {
+                request->sceneId.assign(sceneIdMember->value.GetString(), sceneIdMember->value.GetStringLength());
+            }
+
+            const rapidjson::Value::ConstMemberIterator objectsMember = message.FindMember("objects");
+            if (objectsMember == message.MemberEnd() || !objectsMember->value.IsArray())
+            {
+                BridgeLogError("Discarding load_scene message: 'objects' is missing or not an array");
+                return nullptr;
+            }
+            for (rapidjson::SizeType index = 0; index < objectsMember->value.Size(); ++index)
+            {
+                SceneObjectSpec spec;
+                if (!ParseSceneObjectSpec(objectsMember->value[index], false, spec))
+                {
+                    BridgeLogError("Discarding load_scene message: objects entry %u violates the schema", index);
+                    return nullptr;
+                }
+                request->objects.push_back(AZStd::move(spec));
+            }
+
+            const rapidjson::Value::ConstMemberIterator staticsMember = message.FindMember("statics");
+            if (staticsMember == message.MemberEnd() || !staticsMember->value.IsArray())
+            {
+                BridgeLogError("Discarding load_scene message: 'statics' is missing or not an array");
+                return nullptr;
+            }
+            for (rapidjson::SizeType index = 0; index < staticsMember->value.Size(); ++index)
+            {
+                SceneObjectSpec spec;
+                if (!ParseSceneObjectSpec(staticsMember->value[index], true, spec))
+                {
+                    BridgeLogError("Discarding load_scene message: statics entry %u violates the schema", index);
+                    return nullptr;
+                }
+                request->statics.push_back(AZStd::move(spec));
+            }
+
+            const rapidjson::Value::ConstMemberIterator shmMember = message.FindMember("shm");
+            if (shmMember == message.MemberEnd() || !shmMember->value.IsObject())
+            {
+                BridgeLogError("Discarding load_scene message: 'shm' is missing or not an object");
+                return nullptr;
+            }
+            const rapidjson::Value& shm = shmMember->value;
+
+            const rapidjson::Value::ConstMemberIterator pathMember = shm.FindMember("path");
+            if (pathMember == shm.MemberEnd() || !pathMember->value.IsString() || pathMember->value.GetStringLength() == 0)
+            {
+                BridgeLogError("Discarding load_scene message: shm.path is missing or empty");
+                return nullptr;
+            }
+            request->stateChannel.path.assign(pathMember->value.GetString(), pathMember->value.GetStringLength());
+
+            const rapidjson::Value::ConstMemberIterator headerBytesMember = shm.FindMember("header_bytes");
+            if (headerBytesMember == shm.MemberEnd() || !headerBytesMember->value.IsUint())
+            {
+                BridgeLogError("Discarding load_scene message: shm.header_bytes is missing or not an unsigned integer");
+                return nullptr;
+            }
+            request->stateChannel.headerBytes = headerBytesMember->value.GetUint();
+
+            const rapidjson::Value::ConstMemberIterator slotsMember = shm.FindMember("slots");
+            if (slotsMember == shm.MemberEnd() || !slotsMember->value.IsUint())
+            {
+                BridgeLogError("Discarding load_scene message: shm.slots is missing or not an unsigned integer");
+                return nullptr;
+            }
+            request->stateChannel.slots = slotsMember->value.GetUint();
+
+            const rapidjson::Value::ConstMemberIterator slotBytesMember = shm.FindMember("slot_bytes");
+            if (slotBytesMember == shm.MemberEnd() || !slotBytesMember->value.IsUint())
+            {
+                BridgeLogError("Discarding load_scene message: shm.slot_bytes is missing or not an unsigned integer");
+                return nullptr;
+            }
+            request->stateChannel.slotBytes = slotBytesMember->value.GetUint();
+
+            return request;
         }
     }
 
@@ -172,6 +293,89 @@ namespace IsaacLabBridge
 
     void IsaacLabBridgeSystemComponent::OnTick([[maybe_unused]] float deltaTime, [[maybe_unused]] AZ::ScriptTimePoint time)
     {
+        // Main-thread half of the bridge: apply any load_scene the listener queued, then pull
+        // the newest state frame and drive the scene entities with it.
+        ProcessPendingSceneLoad();
+        ReadAndApplyState();
+    }
+
+    void IsaacLabBridgeSystemComponent::QueuePendingSceneLoad(AZStd::unique_ptr<SceneLoadRequest> request)
+    {
+        AZStd::lock_guard<AZStd::mutex> lock(m_pendingLoadSceneMutex);
+        if (m_pendingLoadScene)
+        {
+            // The main thread has not consumed the previous request yet; the newest scene wins.
+            BridgeLogWarning("A load_scene request is still pending; the newest scene replaces it");
+        }
+        m_pendingLoadScene = AZStd::move(request);
+    }
+
+    void IsaacLabBridgeSystemComponent::ProcessPendingSceneLoad()
+    {
+        AZStd::unique_ptr<SceneLoadRequest> request;
+        {
+            AZStd::lock_guard<AZStd::mutex> lock(m_pendingLoadSceneMutex);
+            if (m_pendingLoadScene)
+            {
+                request = AZStd::move(m_pendingLoadScene);
+            }
+        }
+        if (!request)
+        {
+            return;
+        }
+
+        BridgeLogInfo("Applying load_scene '%s': %zu state object(s), %zu static object(s)",
+            request->sceneId.c_str(), request->objects.size(), request->statics.size());
+
+        // Main thread: the mapper destroys any previous scene first (a repeated load_scene
+        // rebuilds from scratch), then spawns one entity per object and static.
+        m_stateMapper.LoadScene(*request);
+
+        // Re-open the state channel - the new scene may publish through a different file.
+        m_stateReceiver.Close();
+        const StateChannelSpec& channel = request->stateChannel;
+        if (channel.path.empty())
+        {
+            BridgeLogWarning("load_scene carried no shared-memory path; poses will not update until the next load_scene");
+            return;
+        }
+        if (m_stateReceiver.Open(channel.path.c_str(), channel.headerBytes, channel.slots, channel.slotBytes))
+        {
+            BridgeLogInfo("State channel ready; pose updates are live");
+        }
+        else
+        {
+            BridgeLogError("Failed to open the state channel '%s'; poses will not update until the next load_scene",
+                channel.path.c_str());
+        }
+    }
+
+    void IsaacLabBridgeSystemComponent::ReadAndApplyState()
+    {
+        // A scene_reset arrives on the listener thread; apply it here on the main thread,
+        // before any state read can observe the post-reset sequence restart.
+        if (m_sceneResetRequested.exchange(false))
+        {
+            m_stateReceiver.ResetSequenceGate();
+            BridgeLogInfo("Cleared the state-frame sequence gate after scene_reset");
+        }
+
+        // No open channel yet (no load_scene arrived, or its open failed): silently skip -
+        // idling with no scene is the normal steady state.
+        if (!m_stateReceiver.IsOpen())
+        {
+            return;
+        }
+
+        const SceneStateReceiver::ReadResult result = m_stateReceiver.ReadLatest(m_latestFrame);
+        if (result == SceneStateReceiver::ReadResult::FrameRead)
+        {
+            m_stateMapper.Apply(
+                m_latestFrame.records.data(), m_latestFrame.records.size(), m_latestFrame.sequence, m_latestFrame.simTime);
+        }
+        // NoNewFrame and DroppedFrame stay silent here: the receiver already logs drops once
+        // per episode, and an idle or torn writer must not spam the log once per frame.
     }
 
     void IsaacLabBridgeSystemComponent::ListenForControlConnections()
@@ -240,12 +444,12 @@ namespace IsaacLabBridge
         BridgeLogInfo("Control channel listening on %s:%u", ControlChannelHost,
             static_cast<AZ::u32>(ControlChannelPort));
 
-        // P0 limitation: exactly one client connection is served, and after that connection
-        // ends the listener exits instead of accepting a new client. Multi-client support and
-        // reconnect handling are deferred to P1.
-        bool connectionServed = false;
+        // Serve connections until the component deactivates. After every connection ends -
+        // clean shutdown request, peer disconnect, or socket error, each logged inside
+        // ServeControlConnection - the listener returns to the accept loop and waits for the
+        // next client; the listen socket stays open for the lifetime of the listener.
         AZ::u32 pollCount = 0;
-        while (!connectionServed && !m_stopRequested.load())
+        while (!m_stopRequested.load())
         {
             const SocketWaitResult waitResult = WaitUntilReadableOrStop(listenSocket);
             ++pollCount;
@@ -277,13 +481,13 @@ namespace IsaacLabBridge
                 peerAddress.GetAddress().c_str());
             AZ::AzSock::EnableTCPNoDelay(connectionSocket, true);
 
-            // Follow the engine's single-accept precedent (AssetProcessorConnection::ListenThread):
-            // once the one P0 client is connected, the listen socket is no longer needed.
-            AZ::AzSock::CloseSocket(listenSocket);
-            listenSocket = AZ_SOCKET_INVALID;
-
             ServeControlConnection(connectionSocket);
-            connectionServed = true;
+
+            if (!m_stopRequested.load())
+            {
+                BridgeLogInfo("Control channel re-listening for the next connection on %s:%u",
+                    ControlChannelHost, static_cast<AZ::u32>(ControlChannelPort));
+            }
         }
 
         if (AZ::AzSock::IsAzSocketValid(listenSocket))
@@ -437,6 +641,32 @@ namespace IsaacLabBridge
             response.assign(buffer.GetString(), buffer.GetSize());
             response.push_back('\n');
             return SendControlMessage(connectionSocket, response);
+        }
+
+        if (messageType == "load_scene")
+        {
+            // The scene table is parsed here (listener thread) and parked for OnTick, because
+            // entities must be created and activated on the main thread. Consumed, never
+            // echoed or acknowledged - the Python side does not wait for a reply.
+            BridgeLogInfo("Received load_scene message (%zu bytes); parsing the scene table", line.size());
+            AZStd::unique_ptr<SceneLoadRequest> request = ParseLoadSceneMessage(message);
+            if (request)
+            {
+                QueuePendingSceneLoad(AZStd::move(request));
+            }
+            return true;
+        }
+
+        if (messageType == "scene_reset")
+        {
+            // The Python publisher restarts its frame sequence at 1 after a scene_reset;
+            // without clearing the receiver's sequence gate every post-reset frame would
+            // read as a sequence regression and be dropped forever. The gate is receiver
+            // state owned by the main thread, so the request crosses over as an atomic
+            // flag and the next tick applies it. Consumed, never echoed or acknowledged.
+            BridgeLogInfo("Received scene_reset control message; the frame-sequence gate clears on the next tick");
+            m_sceneResetRequested.store(true);
+            return true;
         }
 
         if (messageType == "shutdown")

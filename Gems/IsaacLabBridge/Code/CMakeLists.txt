@@ -55,6 +55,9 @@ ly_add_target(
         PUBLIC
             AZ::AzCore
             AZ::AzFramework
+            # MeshComponent / ModelAsset integration for the spawned scene entities
+            # (transitively provides the Atom header directories).
+            Gem::CommonFeaturesAtom.Public
 )
 
 # Here add ${gem_name} target, it depends on the Private Object library and Public API interface

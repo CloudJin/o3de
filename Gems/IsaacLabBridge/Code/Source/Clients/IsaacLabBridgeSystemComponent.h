@@ -12,9 +12,13 @@
 #include <AzCore/Component/TickBus.h>
 #include <AzCore/Socket/AzSocket.h>
 #include <AzCore/std/parallel/atomic.h>
+#include <AzCore/std/parallel/mutex.h>
 #include <AzCore/std/parallel/thread.h>
+#include <AzCore/std/smart_ptr/unique_ptr.h>
 #include <AzCore/std/string/string.h>
 #include <IsaacLabBridge/IsaacLabBridgeBus.h>
+#include <IsaacLabBridge/RobotStateMapper.h>
+#include <IsaacLabBridge/SceneStateReceiver.h>
 
 namespace IsaacLabBridge
 {
@@ -55,12 +59,16 @@ namespace IsaacLabBridge
         ////////////////////////////////////////////////////////////////////////
 
     private:
-        // Control-channel listener (P0).
+        // Control-channel listener.
         //
         // Serves the newline-delimited JSON control protocol spoken by the Isaac Lab Python
         // client (isaaclab_o3de.bridge): answers handshake_request with handshake_response,
-        // silently consumes heartbeat and state_frame messages (protocol no-echo rule), echoes
-        // any other control message back unchanged, and closes the connection on shutdown.
+        // silently consumes heartbeat and state_frame messages (protocol no-echo rule),
+        // parses load_scene messages into a pending scene request, echoes any other control
+        // message back unchanged, and serves connections until the component deactivates -
+        // after every connection ends (peer disconnect, shutdown request, or socket error,
+        // each logged) the listener returns to accepting the next client.
+        //
         // The listener owns its sockets exclusively; they are created and closed inside the
         // listener thread, so shutdown never touches a socket from another thread.
         enum class SocketWaitResult
@@ -78,8 +86,31 @@ namespace IsaacLabBridge
         bool SendControlMessage(AZSOCKET connectionSocket, const AZStd::string& message);
         SocketWaitResult WaitUntilReadableOrStop(AZSOCKET socket);
 
+        // Scene loading and state application (main thread, driven by OnTick).
+        //
+        // The listener thread parses a load_scene message into a SceneLoadRequest and parks
+        // it in a mutex-guarded pending slot; OnTick moves it out and applies it - entities
+        // must be created and activated on the main thread, and the shared-memory state
+        // channel is opened after the spawn. Every tick then pulls the newest complete state
+        // frame and hands its records to the mapper.
+        void ProcessPendingSceneLoad();
+        void ReadAndApplyState();
+        void QueuePendingSceneLoad(AZStd::unique_ptr<SceneLoadRequest> request);
+
         AZStd::thread m_listenerThread;
         AZStd::atomic_bool m_stopRequested{ false };
+
+        //! Set by the listener thread when a scene_reset control message arrives; consumed
+        //! by the main thread in ReadAndApplyState, because the sequence gate it clears is
+        //! receiver state owned by the main thread.
+        AZStd::atomic_bool m_sceneResetRequested{ false };
+
+        AZStd::mutex m_pendingLoadSceneMutex; //!< Guards m_pendingLoadScene across threads.
+        AZStd::unique_ptr<SceneLoadRequest> m_pendingLoadScene; //!< Parsed load_scene awaiting the main thread.
+
+        RobotStateMapper m_stateMapper; //!< Spawns scene entities and applies per-frame state.
+        SceneStateReceiver m_stateReceiver; //!< Reads the shared-memory state channel.
+        SceneStateReceiver::StateFrame m_latestFrame; //!< Reused decode buffer (keeps its capacity across ticks).
     };
 
 } // namespace IsaacLabBridge
