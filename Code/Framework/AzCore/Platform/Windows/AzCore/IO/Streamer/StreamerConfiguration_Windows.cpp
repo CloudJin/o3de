@@ -327,11 +327,42 @@ namespace AZ::IO
                                 }
                                 else
                                 {
-                                    if (reportHardware)
+                                    // Fork patch (IsaacLab bridge, 2026-10-27): Windows Storage Spaces virtual disks
+                                    // (and other volumes) can report no command queuing at the volume device level
+                                    // while remaining perfectly readable with regular file IO. Skipping such drives
+                                    // entirely makes AZ::IO::Streamer fail every async read from them ("Streamer
+                                    // provided a null buffer in the file read callback"), which breaks project
+                                    // caches hosted on those drives. Register the drive with conservative IO
+                                    // settings instead.
+                                    // The alignment query is independent of command queueing, so ask the volume for
+                                    // its real sector sizes: unbuffered reads (FILE_FLAG_NO_BUFFERING) are validated
+                                    // by the OS against the volume's actual sector sizes, so the struct defaults
+                                    // (AZCORE_GLOBAL_NEW_ALIGNMENT) would fail every read. If the query fails, fall
+                                    // back to 4 KiB, which is valid on both 512-byte and 4 KiB-native volumes.
+                                    CollectAlignmentRequirements(deviceHandle, driveInformation, reportHardware);
+                                    if (driveInformation.m_physicalSectorSize < 512)
                                     {
-                                        AZ_Trace(
-                                            "Streamer", "Skipping drive '%s' because device does not support queuing requests.\n", driveIt);
+                                        driveInformation.m_physicalSectorSize = 4_kib;
                                     }
+                                    if (driveInformation.m_logicalSectorSize < 512)
+                                    {
+                                        driveInformation.m_logicalSectorSize = 4_kib;
+                                    }
+                                    if (driveInformation.m_profile.empty())
+                                    {
+                                        driveInformation.m_profile = "Generic";
+                                    }
+                                    if (driveInformation.m_ioChannelCount == 0)
+                                    {
+                                        driveInformation.m_ioChannelCount = 1;
+                                    }
+                                    hardwareInfo.m_maxPhysicalSectorSize =
+                                        AZStd::max(hardwareInfo.m_maxPhysicalSectorSize, driveInformation.m_physicalSectorSize);
+                                    hardwareInfo.m_maxLogicalSectorSize =
+                                        AZStd::max(hardwareInfo.m_maxLogicalSectorSize, driveInformation.m_logicalSectorSize);
+                                    AZ_Warning("Streamer", false,
+                                        "Drive '%s' does not report command queuing; registering it with conservative IO settings.\n", driveIt);
+                                    driveMappings.insert({ storageDeviceNumber.DeviceNumber, AZStd::move(driveInformation) });
                                 }
                             }
                             else

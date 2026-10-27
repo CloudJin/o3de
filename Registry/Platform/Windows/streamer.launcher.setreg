@@ -5,7 +5,13 @@
         {
             "Streamer":
             {
-                "UseAllHardware": false,
+                // Fork patch (IsaacLab bridge, 2026-10-27): upstream "false" restricts the launcher
+                // Streamer to drives listed under /Amazon/FilePaths at Streamer-activation time.
+                // On machines where the project cache/engine live on a drive not yet present in
+                // FilePaths at that point, every async read from that drive fails with
+                // "Streamer provided a null buffer in the file read callback" and RPI system
+                // assets (shaders/sceneandviewsrgs*) cannot load. Register all fixed drives.
+                "UseAllHardware": true,
                 "Profiles":
                 {
                     "Generic":
