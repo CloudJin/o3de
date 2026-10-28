@@ -84,6 +84,8 @@ namespace IsaacLabBridge
         void ServeControlConnection(AZSOCKET connectionSocket);
         //! Handles one complete JSON line. Returns false when the connection should close.
         bool HandleControlLine(AZSOCKET connectionSocket, const AZStd::string& line);
+        //! Moves the viewport camera (entity "Camera") to the eye/target of a set_camera_view message.
+        void ApplySetCameraView(const rapidjson::Document& document);
         bool SendControlMessage(AZSOCKET connectionSocket, const AZStd::string& message);
         SocketWaitResult WaitUntilReadableOrStop(AZSOCKET socket);
 

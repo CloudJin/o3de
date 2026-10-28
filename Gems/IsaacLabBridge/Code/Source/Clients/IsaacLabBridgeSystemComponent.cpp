@@ -13,9 +13,12 @@
 #include "BridgeLogging.h"
 
 #include <AzCore/Debug/Trace.h>
+#include <AzCore/Component/ComponentApplicationBus.h>
 #include <AzCore/JSON/document.h>
 #include <AzCore/JSON/stringbuffer.h>
 #include <AzCore/JSON/writer.h>
+#include <AzCore/Math/Transform.h>
+#include <AzCore/Math/Vector3.h>
 #include <AzCore/Serialization/SerializeContext.h>
 #include <AzCore/Socket/AzSocket.h>
 #include <AzCore/std/parallel/lock.h>
@@ -698,6 +701,17 @@ namespace IsaacLabBridge
             return true;
         }
 
+        if (messageType == "set_camera_view")
+        {
+            // Python-driven viewport framing: the visualizer auto-frames after its first
+            // published frame (or any explicit set_camera_view), because task scenes spawn
+            // far from the DefaultLevel camera (e.g. the A1 velocity task puts env_0 80 m
+            // out). Consumed, never echoed - an echo would bounce back to Python, whose
+            // handler forwards it again, ping-ponging forever.
+            ApplySetCameraView(message);
+            return true;
+        }
+
         if (messageType == "shutdown")
         {
             BridgeLogInfo("Received shutdown request; closing the control channel");
@@ -709,6 +723,64 @@ namespace IsaacLabBridge
         AZStd::string echo(line);
         echo.push_back('\n');
         return SendControlMessage(connectionSocket, echo);
+    }
+
+    void IsaacLabBridgeSystemComponent::ApplySetCameraView(const rapidjson::Document& document)
+    {
+        // The message shape mirrors the Python visualizer's set_camera_view: eye and target
+        // as 3-element number arrays (meters, Z-up world, matching the published transforms).
+        auto readVec3 = [&document](const char* key, AZ::Vector3& out) -> bool {
+            auto member = document.FindMember(key);
+            if (member == document.MemberEnd() || !member->value.IsArray() || member->value.Size() != 3)
+            {
+                return false;
+            }
+            for (rapidjson::SizeType i = 0; i < 3; ++i)
+            {
+                if (!member->value[i].IsNumber())
+                {
+                    return false;
+                }
+            }
+            out = AZ::Vector3(
+                static_cast<float>(member->value[0].GetDouble()),
+                static_cast<float>(member->value[1].GetDouble()),
+                static_cast<float>(member->value[2].GetDouble()));
+            return true;
+        };
+
+        AZ::Vector3 eye, target;
+        if (!readVec3("eye", eye) || !readVec3("target", target))
+        {
+            BridgeLogWarning("Discarding set_camera_view message: 'eye'/'target' must be 3-element number arrays");
+            return;
+        }
+
+        // The DefaultLevel camera is named "Camera"; the fly-camera input component reads
+        // the world transform back every tick, so an external SetWorldTM sticks (no internal
+        // pose state to snap back from). CreateLookAt points the local +Y (camera forward)
+        // axis from eye toward target.
+        AZ::EntityId cameraId;
+        AZ::ComponentApplicationBus::Broadcast(
+            &AZ::ComponentApplicationRequests::EnumerateEntities,
+            [&cameraId](AZ::Entity* entity)
+            {
+                if (entity != nullptr && entity->GetName() == "Camera")
+                {
+                    cameraId = entity->GetId();
+                }
+            });
+        if (!cameraId.IsValid())
+        {
+            BridgeLogWarning("set_camera_view: no entity named 'Camera' in the level; camera not moved");
+            return;
+        }
+
+        const AZ::Transform view = AZ::Transform::CreateLookAt(eye, target);
+        AZ::TransformBus::Event(cameraId, &AZ::TransformBus::Events::SetWorldTM, view);
+        BridgeLogInfo(
+            "Viewport camera moved to eye (%.2f, %.2f, %.2f) looking at (%.2f, %.2f, %.2f)",
+            eye.GetX(), eye.GetY(), eye.GetZ(), target.GetX(), target.GetY(), target.GetZ());
     }
 
     bool IsaacLabBridgeSystemComponent::SendControlMessage(AZSOCKET connectionSocket, const AZStd::string& message)
