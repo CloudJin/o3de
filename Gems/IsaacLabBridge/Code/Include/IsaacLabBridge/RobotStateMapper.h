@@ -9,19 +9,14 @@
 #pragma once
 
 #include <AzCore/Asset/AssetCommon.h>
+#include <AzCore/Component/EntityId.h>
 #include <AzCore/base.h>
 #include <AzCore/std/containers/unordered_map.h>
 #include <AzCore/std/containers/unordered_set.h>
-#include <AzCore/std/smart_ptr/unique_ptr.h>
 #include <AzCore/std/string/string.h>
 #include <AzCore/std/containers/vector.h>
 
 #include <IsaacLabBridge/Protocol.h>
-
-namespace AZ
-{
-    class Entity;
-}
 
 namespace IsaacLabBridge
 {
@@ -66,8 +61,15 @@ namespace IsaacLabBridge
     //! create/activate on the main thread). The listener thread parses control messages into
     //! a SceneLoadRequest; the system component's OnTick hands it here.
     //!
-    //! Repeated load_scene calls rebuild from scratch: Clear() destroys every previous entity
-    //! (deactivate, then destruct - the entity destructor's own behavior is not relied on)
+    //! Entities are created, activated, and destroyed through the game entity context
+    //! (AzFramework::GameEntityContextRequestBus), never as bare AZ::Entity instances:
+    //! only entities owned by that context resolve the owning-context -> Main scene ->
+    //! RPI::Scene chain that MeshComponentController::Activate needs to reach the
+    //! MeshFeatureProcessor, so they actually render. The context owns the entity lifetime;
+    //! this class tracks ids only.
+    //!
+    //! Repeated load_scene calls rebuild from scratch: Clear() hands every previous entity
+    //! back to the context (deactivated immediately, destroyed on the next engine tick)
     //! before the new scene spawns. Scale note: AZ::Transform carries a uniform scale only
     //! (no per-axis scale API), so every entity is spawned at the mean of its size and
     //! flat/elongated placeholders render as cubes of that mean edge.
@@ -100,17 +102,17 @@ namespace IsaacLabBridge
         }
 
     private:
-        AZ::Entity* SpawnEntity(const SceneObjectSpec& spec, const AZ::Data::AssetId& modelAssetId);
+        AZ::EntityId SpawnEntity(const SceneObjectSpec& spec, const AZ::Data::AssetId& modelAssetId);
 
         struct SpawnedEntity
         {
-            AZStd::unique_ptr<AZ::Entity> m_entity; //!< Owned runtime entity.
+            AZ::EntityId m_entityId; //!< Entity owned by the game entity context; invalid when spawning failed.
             AZ::s32 m_objectId = 0; //!< Object id; 0 for statics (informational only).
         };
 
         struct MappedObject
         {
-            AZ::Entity* m_entity = nullptr; //!< The entity this id drives.
+            AZ::EntityId m_entityId; //!< The entity this id drives; invalid when spawning failed.
             float m_uniformScale = 1.0f; //!< Per-object scale to preserve across SetWorldTM calls.
         };
 

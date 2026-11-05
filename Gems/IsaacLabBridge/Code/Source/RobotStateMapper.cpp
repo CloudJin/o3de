@@ -20,6 +20,7 @@
 #include <AzCore/Math/Transform.h>
 #include <AzCore/Memory/Memory_fwd.h>
 #include <AzFramework/Components/TransformComponent.h>
+#include <AzFramework/Entity/GameEntityContextBus.h>
 
 namespace IsaacLabBridge
 {
@@ -50,16 +51,19 @@ namespace IsaacLabBridge
         m_warnedUnknownIds.clear();
         m_appliedFrames = 0;
 
-        // Deactivate explicitly before destruction: teardown must not depend on what the
-        // entity destructor does (or does not do) with an active entity.
-        for (SpawnedEntity& entry : m_entities)
+        // Ownership is the game entity context's: hand each entity back through the bus.
+        // DestroyGameEntity deactivates immediately (the entity detaches from rendering
+        // right away) and frees the entity on the next engine tick, which is safe against
+        // destroying during activation.
+        for (const SpawnedEntity& entry : m_entities)
         {
-            if (entry.m_entity && entry.m_entity->GetState() == AZ::Entity::State::Active)
+            if (entry.m_entityId.IsValid())
             {
-                entry.m_entity->Deactivate();
+                AzFramework::GameEntityContextRequestBus::Broadcast(
+                    &AzFramework::GameEntityContextRequestBus::Events::DestroyGameEntity, entry.m_entityId);
             }
         }
-        m_entities.clear(); // unique_ptr destruction finishes the job
+        m_entities.clear();
     }
 
     void RobotStateMapper::LoadScene(const SceneLoadRequest& request)
@@ -67,6 +71,21 @@ namespace IsaacLabBridge
         // Repeated load_scene rebuilds from scratch: destroy every previous entity first,
         // then spawn the new scene.
         Clear();
+
+        // The game entity context is the only sanctioned owner of runtime gameplay entities:
+        // it is registered with the Main AzFramework::Scene, whose RPI::Scene subsystem the
+        // MeshFeatureProcessor lookup resolves through. Without it nothing can render, so a
+        // missing context fails the load loudly instead of spawning invisible entities.
+        AzFramework::EntityContext* gameEntityContext = nullptr;
+        AzFramework::GameEntityContextRequestBus::BroadcastResult(
+            gameEntityContext, &AzFramework::GameEntityContextRequestBus::Events::GetGameEntityContextInstance);
+        if (gameEntityContext == nullptr)
+        {
+            BridgeLogError("Game entity context is unavailable; cannot spawn scene '%s'"
+                " (entities would be invisible). Check that the GameEntityContext system component is active.",
+                request.sceneId.c_str());
+            return;
+        }
 
         // Resolve the placeholder box product once per scene. The catalog answer is only a
         // lookup (never auto-registers); a miss leaves the entities invisible but pose-correct.
@@ -83,15 +102,15 @@ namespace IsaacLabBridge
 
         for (const SceneObjectSpec& object : request.objects)
         {
-            AZ::Entity* entity = SpawnEntity(object, boxAssetId);
-            m_objectsById[object.id] = MappedObject{ entity, UniformScaleOf(object) };
-            m_entities.push_back(SpawnedEntity{ AZStd::unique_ptr<AZ::Entity>(entity), object.id });
+            AZ::EntityId entityId = SpawnEntity(object, boxAssetId);
+            m_objectsById[object.id] = MappedObject{ entityId, UniformScaleOf(object) };
+            m_entities.push_back(SpawnedEntity{ entityId, object.id });
         }
 
         for (const SceneObjectSpec& sceneStatic : request.statics)
         {
-            AZ::Entity* entity = SpawnEntity(sceneStatic, boxAssetId);
-            m_entities.push_back(SpawnedEntity{ AZStd::unique_ptr<AZ::Entity>(entity), 0 });
+            AZ::EntityId entityId = SpawnEntity(sceneStatic, boxAssetId);
+            m_entities.push_back(SpawnedEntity{ entityId, 0 });
         }
 
         BridgeLogInfo("Scene '%s' live: %zu state object(s), %zu static object(s)",
@@ -120,8 +139,8 @@ namespace IsaacLabBridge
                 }
                 continue;
             }
-            AZ::Entity* entity = mapped->second.m_entity;
-            if (entity == nullptr)
+            const AZ::EntityId entityId = mapped->second.m_entityId;
+            if (!entityId.IsValid())
             {
                 if (m_warnedUnknownIds.insert(record.objectId).second)
                 {
@@ -138,7 +157,7 @@ namespace IsaacLabBridge
                 record.quatXyzw[0], record.quatXyzw[1], record.quatXyzw[2], record.quatXyzw[3]);
             const AZ::Vector3 position(record.position[0], record.position[1], record.position[2]);
             const AZ::Transform worldTransform(position, rotation, mapped->second.m_uniformScale);
-            AZ::TransformBus::Event(entity->GetId(), &AZ::TransformBus::Events::SetWorldTM, worldTransform);
+            AZ::TransformBus::Event(entityId, &AZ::TransformBus::Events::SetWorldTM, worldTransform);
         }
 
         ++m_appliedFrames;
@@ -152,16 +171,34 @@ namespace IsaacLabBridge
         }
     }
 
-    AZ::Entity* RobotStateMapper::SpawnEntity(const SceneObjectSpec& spec, const AZ::Data::AssetId& modelAssetId)
+    AZ::EntityId RobotStateMapper::SpawnEntity(const SceneObjectSpec& spec, const AZ::Data::AssetId& modelAssetId)
     {
-        // Runtime-entity recipe (engine precedent, FastNoiseTest.cpp): plain AZ::Entity with
-        // the runtime TransformComponent and the MeshComponent (by TypeId), Init, Activate,
-        // then point the mesh at the placeholder box product.
-        AZ::Entity* entity = aznew AZ::Entity(spec.name.empty() ? "IsaacLabBridgeObject" : spec.name.c_str());
+        // Create, configure, and activate through the game entity context - never as a bare
+        // AZ::Entity. MeshComponentController::Activate resolves its MeshFeatureProcessor
+        // through the entity's owning context (EntityIdContextQueryBus) -> Main
+        // AzFramework::Scene -> RPI::Scene subsystem, so a context-less entity reports
+        // "Unable to find a MeshFeatureProcessorInterface" and never renders. CreateGameEntity
+        // hands back an entity in the Init state with runtime activation deferred, which is
+        // exactly what adding components before activation needs.
+        const char* entityName = spec.name.empty() ? "IsaacLabBridgeObject" : spec.name.c_str();
+        AZ::Entity* entity = nullptr;
+        AzFramework::GameEntityContextRequestBus::BroadcastResult(
+            entity, &AzFramework::GameEntityContextRequestBus::Events::CreateGameEntity, entityName);
+        if (entity == nullptr)
+        {
+            BridgeLogError("Game entity context refused to create entity '%s'; the object stays absent"
+                " from the viewport (its state records will be ignored)",
+                entityName);
+            return AZ::EntityId();
+        }
+
         entity->CreateComponent<AzFramework::TransformComponent>();
         entity->CreateComponent(AZ::Render::MeshComponentTypeId);
-        entity->Init();
-        entity->Activate();
+
+        // Activate through the context as well, so the ownership registration is complete
+        // before MeshComponentController::Activate performs its feature-processor lookup.
+        AzFramework::GameEntityContextRequestBus::Broadcast(
+            &AzFramework::GameEntityContextRequestBus::Events::ActivateGameEntity, entity->GetId());
 
         if (modelAssetId.IsValid())
         {
@@ -178,6 +215,6 @@ namespace IsaacLabBridge
 
         BridgeLogInfo("Spawned %s entity '%s' (id %d, uniform scale %.3f)",
             spec.isStatic ? "static" : "state", spec.name.c_str(), spec.id, uniformScale);
-        return entity;
+        return entity->GetId();
     }
 } // namespace IsaacLabBridge
