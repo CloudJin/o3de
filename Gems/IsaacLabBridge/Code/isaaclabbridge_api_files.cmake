@@ -7,6 +7,7 @@
 set(FILES
     Include/IsaacLabBridge/IsaacLabBridgeBus.h
     Include/IsaacLabBridge/IsaacLabBridgeTypeIds.h
+    Include/IsaacLabBridge/CursorModeController.h
     Include/IsaacLabBridge/InputForwarder.h
     Include/IsaacLabBridge/Protocol.h
     Include/IsaacLabBridge/RobotStateMapper.h

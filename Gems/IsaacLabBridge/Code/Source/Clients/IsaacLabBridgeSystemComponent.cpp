@@ -270,6 +270,10 @@ namespace IsaacLabBridge
         m_inputForwarder.Activate();
         BridgeLogInfo("Keyboard shortcut forwarder active (P toggles pause, R requests reset)");
 
+        // Viewport cursor mode listener (raw input): the first tick restores the visible
+        // cursor; afterwards a click captures it for free-look and Escape releases it.
+        m_cursorModeController.Activate();
+
         if (m_listenerThread.joinable())
         {
             // Should not happen: Activate/Deactivate are paired by the component application.
@@ -290,6 +294,10 @@ namespace IsaacLabBridge
         // point, so the listener thread below drains at most what was already queued.
         m_inputForwarder.Deactivate();
 
+        // Raw input capture goes away with it; the controller releases the cursor if it
+        // is currently captured, so a deactivating bridge never strands a hidden cursor.
+        m_cursorModeController.Deactivate();
+
         AZ::TickBus::Handler::BusDisconnect();
         IsaacLabBridgeRequestBus::Handler::BusDisconnect();
 
@@ -306,6 +314,11 @@ namespace IsaacLabBridge
 
     void IsaacLabBridgeSystemComponent::OnTick([[maybe_unused]] float deltaTime, [[maybe_unused]] AZ::ScriptTimePoint time)
     {
+        // First tick after the engine finished booting: undo CSystem::Init's hidden game
+        // cursor so the viewport starts in UI mode (visible cursor, idle camera). The
+        // controller is one-shot, so this call is a no-op on every later tick.
+        m_cursorModeController.RestoreVisibleCursorOnStartup();
+
         // Main-thread half of the bridge: apply any load_scene the listener queued, then pull
         // the newest state frame and drive the scene entities with it.
         ProcessPendingSceneLoad();

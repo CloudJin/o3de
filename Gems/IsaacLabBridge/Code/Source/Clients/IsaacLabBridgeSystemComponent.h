@@ -17,6 +17,7 @@
 #include <AzCore/std/smart_ptr/unique_ptr.h>
 #include <AzCore/std/string/string.h>
 #include <IsaacLabBridge/IsaacLabBridgeBus.h>
+#include <IsaacLabBridge/CursorModeController.h>
 #include <IsaacLabBridge/InputForwarder.h>
 #include <IsaacLabBridge/RobotStateMapper.h>
 #include <IsaacLabBridge/SceneStateReceiver.h>
@@ -115,6 +116,11 @@ namespace IsaacLabBridge
         AZStd::atomic_bool m_stopRequested{ false };
 
         InputForwarder m_inputForwarder; //!< Captures the P/R shortcuts (main thread) and queues outbound messages.
+
+        //! Viewport cursor mode: visible (UI mode) until a click captures the cursor for
+        //! free-look, Escape releases it back. Owns the startup restore that undoes the
+        //! engine's default hidden game cursor on the first tick.
+        CursorModeController m_cursorModeController;
 
         //! Listener-thread-only guard for the no-client drop warning: warns on the first
         //! drop of a disconnected episode and re-arms when the next client connects, so a
