@@ -89,8 +89,9 @@ namespace IsaacLabBridge
         void LoadScene(const SceneLoadRequest& request);
 
         //! Applies one decoded state frame: per record, looks the object up by id and sets its
-        //! world transform (position and xyzw quaternion pass through unchanged). Unknown ids
-        //! log one warning per id per scene and are otherwise ignored - never a rebuild.
+        //! world transform (position and xyzw quaternion pass through unchanged), and shows or
+        //! hides its mesh to follow the record's ObjectFlagVisible bit. Unknown ids log one
+        //! warning per id per scene and are otherwise ignored - never a rebuild.
         void Apply(const Protocol::ObjectStateRecord* records, size_t recordCount, AZ::u64 sequence, double simTime);
 
         //! Destroys every spawned entity and clears all mappings. Idempotent.
@@ -114,6 +115,7 @@ namespace IsaacLabBridge
         {
             AZ::EntityId m_entityId; //!< The entity this id drives; invalid when spawning failed.
             float m_uniformScale = 1.0f; //!< Per-object scale to preserve across SetWorldTM calls.
+            bool m_visible = true; //!< Mesh visibility last applied (entities spawn visible).
         };
 
         AZStd::vector<SpawnedEntity> m_entities; //!< Every spawned entity, in spawn order.

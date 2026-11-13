@@ -128,7 +128,7 @@ namespace IsaacLabBridge
         for (size_t recordIndex = 0; recordIndex < recordCount; ++recordIndex)
         {
             const Protocol::ObjectStateRecord& record = records[recordIndex];
-            const auto mapped = m_objectsById.find(record.objectId);
+            auto mapped = m_objectsById.find(record.objectId);
             if (mapped == m_objectsById.end())
             {
                 // Unknown id: one warning per id per scene; the scene is never rebuilt over it.
@@ -158,6 +158,16 @@ namespace IsaacLabBridge
             const AZ::Vector3 position(record.position[0], record.position[1], record.position[2]);
             const AZ::Transform worldTransform(position, rotation, mapped->second.m_uniformScale);
             AZ::TransformBus::Event(entityId, &AZ::TransformBus::Events::SetWorldTM, worldTransform);
+
+            // Bit 0 of flags is visibility. Only a change reaches the mesh component, so the
+            // steady state (every record visible) costs one compare per record.
+            const bool visible = (record.flags & Protocol::ObjectFlagVisible) != 0;
+            if (visible != mapped->second.m_visible)
+            {
+                AZ::Render::MeshComponentRequestBus::Event(
+                    entityId, &AZ::Render::MeshComponentRequestBus::Events::SetVisibility, visible);
+                mapped->second.m_visible = visible;
+            }
         }
 
         ++m_appliedFrames;
