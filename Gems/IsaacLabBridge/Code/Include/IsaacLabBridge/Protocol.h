@@ -41,7 +41,9 @@ namespace IsaacLabBridge::Protocol
     {
         AZ::u32 magic; //!< ShmFileMagic.
         AZ::u16 version; //!< ShmLayoutVersion.
-        AZ::u16 slots; //!< Slot count (2: double buffered).
+        //! Slot count (2: double buffered). Named slotCount, not slots: Qt's moc `#define slots`
+        //! (unless QT_NO_KEYWORDS) would erase a member named slots and break IsaacLabBridge.Editor.
+        AZ::u16 slotCount;
         AZ::u32 slotBytes; //!< Payload capacity of one slot.
         AZ::u32 reserved; //!< Future expansion; senders write zero, readers must ignore.
         AZ::u64 writeSequence; //!< Sequence of the newest complete frame.

@@ -45,7 +45,7 @@ namespace IsaacLabBridge
         m_mappedBytes = 0;
     }
 
-    bool SceneStateReceiver::Open(const char* path, AZ::u32 headerBytes, AZ::u32 slots, AZ::u32 slotBytes)
+    bool SceneStateReceiver::Open(const char* path, AZ::u32 headerBytes, AZ::u32 slotCount, AZ::u32 slotBytes)
     {
         Close();
 
@@ -60,15 +60,15 @@ namespace IsaacLabBridge
                 path, headerBytes, sizeof(Protocol::ShmFileHeader));
             return false;
         }
-        if (slots == 0 || slotBytes == 0)
+        if (slotCount == 0 || slotBytes == 0)
         {
-            BridgeLogError("Cannot open the state channel '%s': slots (%u) and slot_bytes (%u) must both be positive",
-                path, slots, slotBytes);
+            BridgeLogError("Cannot open the state channel '%s': slotCount (%u) and slot_bytes (%u) must both be positive",
+                path, slotCount, slotBytes);
             return false;
         }
 
         const AZ::u64 slotStride = slotBytes + sizeof(Protocol::ShmSlotTrailer);
-        const AZ::u64 totalBytes = headerBytes + static_cast<AZ::u64>(slots) * slotStride;
+        const AZ::u64 totalBytes = headerBytes + static_cast<AZ::u64>(slotCount) * slotStride;
 
         // Try a named file-mapping object first. The Python channel memory-maps a real file,
         // so on Windows the expected outcome of this call is a miss and the file-backed path
@@ -118,7 +118,7 @@ namespace IsaacLabBridge
         m_mappingHandle = mapping;
         m_mappedView = static_cast<unsigned char*>(view);
         m_mappedBytes = totalBytes;
-        m_slots = slots;
+        m_slots = slotCount;
         m_slotBytes = slotBytes;
         m_lastSequence = 0;
         m_gateArmed = false;
@@ -142,14 +142,14 @@ namespace IsaacLabBridge
             header->magic == Protocol::ShmFileMagic && header->version == Protocol::ShmLayoutVersion;
         if (hasStateHeader)
         {
-            if (header->slots == slots && header->slotBytes == slotBytes)
+            if (header->slotCount == slotCount && header->slotBytes == slotBytes)
             {
                 BridgeLogInfo("Mapped the shared-memory state file '%s' (%llu bytes, %u slot(s) of %u payload bytes)",
-                    path, totalBytes, slots, slotBytes);
+                    path, totalBytes, slotCount, slotBytes);
                 return true;
             }
             BridgeLogError("The shared-memory state file '%s' has %u slot(s) of %u bytes, expected %u slot(s) of %u",
-                path, header->slots, header->slotBytes, slots, slotBytes);
+                path, header->slotCount, header->slotBytes, slotCount, slotBytes);
             Close();
             return false;
         }
@@ -166,7 +166,7 @@ namespace IsaacLabBridge
 
         InitializeFreshFile();
         BridgeLogInfo("Created and initialized the shared-memory state file '%s' (%llu bytes, %u slot(s) of %u payload bytes)",
-            path, totalBytes, slots, slotBytes);
+            path, totalBytes, slotCount, slotBytes);
         return true;
     }
 
@@ -179,7 +179,7 @@ namespace IsaacLabBridge
         auto* header = reinterpret_cast<Protocol::ShmFileHeader*>(m_mappedView);
         header->magic = Protocol::ShmFileMagic;
         header->version = Protocol::ShmLayoutVersion;
-        header->slots = static_cast<AZ::u16>(m_slots);
+        header->slotCount = static_cast<AZ::u16>(m_slots);
         header->slotBytes = m_slotBytes;
         header->reserved = 0;
         header->writeSequence = 0;
@@ -232,7 +232,7 @@ namespace IsaacLabBridge
             reinterpret_cast<const volatile Protocol::ShmFileHeader*>(m_mappedView);
         const AZ::u32 fileMagic = header->magic;
         const AZ::u16 fileVersion = header->version;
-        const AZ::u32 fileSlots = header->slots;
+        const AZ::u32 fileSlots = header->slotCount;
         const AZ::u32 fileSlotBytes = header->slotBytes;
         const AZ::u64 fileWriteSequence = header->writeSequence;
         const AZ::u32 fileActiveSlot = header->activeSlot;

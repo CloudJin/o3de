@@ -85,7 +85,7 @@ namespace IsaacLabBridge
     {
         AZStd::string path; //!< Path of the backing file the Python channel memory-maps.
         AZ::u32 headerBytes = sizeof(Protocol::ShmFileHeader); //!< File header size (32 on the wire).
-        AZ::u32 slots = 2; //!< Slot count (2: double buffered).
+        AZ::u32 slotCount = 2; //!< Slot count (2: double buffered).
         AZ::u32 slotBytes = 0; //!< Payload capacity of one slot.
     };
 

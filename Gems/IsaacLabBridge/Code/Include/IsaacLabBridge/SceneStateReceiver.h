@@ -20,7 +20,7 @@ namespace IsaacLabBridge
     //! (isaaclab_o3de.bridge.transport.SharedMemoryStateChannel).
     //!
     //! The backing store is a memory-mapped file laid out per Protocol.h: a 32-byte header,
-    //! then `slots` slots, each `slotBytes` of payload followed by a 16-byte trailer. The
+    //! then `slotCount` slots, each `slotBytes` of payload followed by a 16-byte trailer. The
     //! reader mirrors the writer's protocol exactly: snapshot the header, read the active
     //! slot, require the slot's trailer to agree with the snapshot (magic and sequence) and
     //! to describe a payload of sane size, copy the payload, and then re-read the trailer
@@ -81,7 +81,7 @@ namespace IsaacLabBridge
         //! sized to the advertised layout, and initialized when it is not a state channel
         //! yet. Returns false when the store cannot be opened or an existing state header
         //! does not match the advertised layout.
-        bool Open(const char* path, AZ::u32 headerBytes, AZ::u32 slots, AZ::u32 slotBytes);
+        bool Open(const char* path, AZ::u32 headerBytes, AZ::u32 slotCount, AZ::u32 slotBytes);
 
         //! Unmaps the backing store and closes every handle. Idempotent.
         void Close();

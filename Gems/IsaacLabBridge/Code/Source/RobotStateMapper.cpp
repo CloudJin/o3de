@@ -381,7 +381,7 @@ namespace IsaacLabBridge
         AZ::Render::MaterialAssignmentLabelMap labels;
         AZ::Render::MaterialConsumerRequestBus::EventResult(
             labels, entityId, &AZ::Render::MaterialConsumerRequestBus::Events::GetMaterialLabels);
-        AZStd::vector<AZStd::pair<AZ::Render::MaterialAssignmentId, AZStd::string>> slots;
+        AZStd::vector<AZStd::pair<AZ::Render::MaterialAssignmentId, AZStd::string>> slotLabels;
         for (const auto& label : labels)
         {
             // Model-wide slot ids only: one override covers every LOD of that slot. Same test as
@@ -390,10 +390,10 @@ namespace IsaacLabBridge
             if (label.first.m_lodIndex == AZ::Render::MaterialAssignmentId::NonLodIndex &&
                 label.first.m_materialSlotStableId != AZ::RPI::ModelMaterialSlot::InvalidStableId)
             {
-                slots.emplace_back(label.first, label.second);
+                slotLabels.emplace_back(label.first, label.second);
             }
         }
-        if (slots.empty())
+        if (slotLabels.empty())
         {
             return false;
         }
@@ -403,7 +403,7 @@ namespace IsaacLabBridge
             // Exact glTF material name first; then the sanitized form; then, for a single-slot
             // model with a single override, the only slot there is.
             const AZ::Render::MaterialAssignmentId* slotId = nullptr;
-            for (const auto& slot : slots)
+            for (const auto& slot : slotLabels)
             {
                 if (slot.second == material.slot)
                 {
@@ -414,7 +414,7 @@ namespace IsaacLabBridge
             if (slotId == nullptr)
             {
                 const AZStd::string wanted = SanitizedLabel(material.slot);
-                for (const auto& slot : slots)
+                for (const auto& slot : slotLabels)
                 {
                     if (SanitizedLabel(slot.second) == wanted)
                     {
@@ -423,16 +423,16 @@ namespace IsaacLabBridge
                     }
                 }
             }
-            if (slotId == nullptr && slots.size() == 1 && overrides.size() == 1)
+            if (slotId == nullptr && slotLabels.size() == 1 && overrides.size() == 1)
             {
-                slotId = &slots.front().first;
+                slotId = &slotLabels.front().first;
                 BridgeLogInfo("Visual '%s': material slot '%s' matched the model's only slot '%s'",
-                    entityName.c_str(), material.slot.c_str(), slots.front().second.c_str());
+                    entityName.c_str(), material.slot.c_str(), slotLabels.front().second.c_str());
             }
             if (slotId == nullptr)
             {
                 AZStd::string available;
-                for (const auto& slot : slots)
+                for (const auto& slot : slotLabels)
                 {
                     available += available.empty() ? "" : ", ";
                     available += slot.second;

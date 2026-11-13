@@ -379,7 +379,7 @@ namespace IsaacLabBridge
                 BridgeLogError("Discarding load_scene message: shm.slots is missing or not an unsigned integer");
                 return nullptr;
             }
-            request->stateChannel.slots = slotsMember->value.GetUint();
+            request->stateChannel.slotCount = slotsMember->value.GetUint();
 
             const rapidjson::Value::ConstMemberIterator slotBytesMember = shm.FindMember("slot_bytes");
             if (slotBytesMember == shm.MemberEnd() || !slotBytesMember->value.IsUint())
@@ -554,7 +554,7 @@ namespace IsaacLabBridge
             BridgeLogWarning("load_scene carried no shared-memory path; poses will not update until the next load_scene");
             return;
         }
-        if (m_stateReceiver.Open(channel.path.c_str(), channel.headerBytes, channel.slots, channel.slotBytes))
+        if (m_stateReceiver.Open(channel.path.c_str(), channel.headerBytes, channel.slotCount, channel.slotBytes))
         {
             BridgeLogInfo("State channel ready; pose updates are live");
         }
