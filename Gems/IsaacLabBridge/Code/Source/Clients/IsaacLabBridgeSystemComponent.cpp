@@ -37,10 +37,10 @@ namespace IsaacLabBridge
         constexpr AZ::s32 SupportedProtocolVersion = Protocol::StateFrameVersion;
 
         // Scene mapping versions (isaaclab_o3de.scene_import.robot_mapping SUPPORTED_MAPPING_VERSIONS)
-        // this bridge can spawn: 1 = placeholder boxes. Independent of the protocol version -
+        // this bridge can spawn: 1 = placeholder boxes, 2 = kit meshes. Independent of the protocol version -
         // the handshake advertises the list and refuses a client that asks for anything else,
         // so a scene the bridge cannot spawn fails at connect instead of dropping every frame.
-        constexpr AZ::s32 SupportedMappingVersions[] = { 1 };
+        constexpr AZ::s32 SupportedMappingVersions[] = { 1, 2 };
 
         bool IsSupportedMappingVersion(AZ::s32 mappingVersion)
         {
@@ -80,14 +80,15 @@ namespace IsaacLabBridge
         // consumed exactly as the Python side computed it. Any schema violation drops the
         // whole message - a scene is applied atomically or not at all - with one log line
         // naming the fault.
-        bool ReadFloatTriple(const rapidjson::Value& owner, const char* key, float outValues[3])
+        template<size_t Count>
+        bool ReadFloats(const rapidjson::Value& owner, const char* key, float (&outValues)[Count])
         {
             const rapidjson::Value::ConstMemberIterator member = owner.FindMember(key);
-            if (member == owner.MemberEnd() || !member->value.IsArray() || member->value.Size() != 3)
+            if (member == owner.MemberEnd() || !member->value.IsArray() || member->value.Size() != Count)
             {
                 return false;
             }
-            for (rapidjson::SizeType index = 0; index < 3; ++index)
+            for (rapidjson::SizeType index = 0; index < static_cast<rapidjson::SizeType>(Count); ++index)
             {
                 if (!member->value[index].IsNumber())
                 {
@@ -98,60 +99,213 @@ namespace IsaacLabBridge
             return true;
         }
 
-        bool ParseSceneObjectSpec(const rapidjson::Value& value, bool isStatic, SceneObjectSpec& outSpec)
+        bool ReadString(const rapidjson::Value& owner, const char* key, AZStd::string& outValue)
         {
-            if (!value.IsObject())
+            const rapidjson::Value::ConstMemberIterator member = owner.FindMember(key);
+            if (member == owner.MemberEnd() || !member->value.IsString())
             {
                 return false;
             }
+            outValue.assign(member->value.GetString(), member->value.GetStringLength());
+            return true;
+        }
 
-            const rapidjson::Value::ConstMemberIterator nameMember = value.FindMember("name");
-            if (nameMember == value.MemberEnd() || !nameMember->value.IsString())
+        // Optional number: absent is fine (outHas stays false), present-but-not-a-number fails.
+        bool ReadOptionalFloat(const rapidjson::Value& owner, const char* key, bool& outHas, float& outValue)
+        {
+            const rapidjson::Value::ConstMemberIterator member = owner.FindMember(key);
+            if (member == owner.MemberEnd())
+            {
+                return true;
+            }
+            if (!member->value.IsNumber())
             {
                 return false;
             }
-            outSpec.name.assign(nameMember->value.GetString(), nameMember->value.GetStringLength());
+            outHas = true;
+            outValue = member->value.GetFloat();
+            return true;
+        }
+
+        // Shared head of every objects/statics entry: the name, and for state-driven objects
+        // the kind and the pre-assigned id.
+        bool ParseObjectIdentity(const rapidjson::Value& value, bool isStatic, SceneObjectSpec& outSpec)
+        {
+            if (!value.IsObject() || !ReadString(value, "name", outSpec.name))
+            {
+                return false;
+            }
             outSpec.isStatic = isStatic;
-
             if (!isStatic)
             {
                 // Objects are state-driven: kind and the pre-assigned id are mandatory.
-                const rapidjson::Value::ConstMemberIterator kindMember = value.FindMember("kind");
-                if (kindMember == value.MemberEnd() || !kindMember->value.IsString())
+                if (!ReadString(value, "kind", outSpec.kind) || !ReadInt(value, "id", outSpec.id))
                 {
                     return false;
                 }
-                outSpec.kind.assign(kindMember->value.GetString(), kindMember->value.GetStringLength());
-
-                const rapidjson::Value::ConstMemberIterator idMember = value.FindMember("id");
-                if (idMember == value.MemberEnd() || !idMember->value.IsInt())
-                {
-                    return false;
-                }
-                outSpec.id = idMember->value.GetInt();
-            }
-
-            const rapidjson::Value::ConstMemberIterator shapeMember = value.FindMember("shape");
-            if (shapeMember == value.MemberEnd() || !shapeMember->value.IsString())
-            {
-                return false;
-            }
-            outSpec.shape.assign(shapeMember->value.GetString(), shapeMember->value.GetStringLength());
-
-            if (!ReadFloatTriple(value, "size", outSpec.size) || !ReadFloatTriple(value, "color", outSpec.color))
-            {
-                return false;
-            }
-            if (isStatic && !ReadFloatTriple(value, "position", outSpec.position))
-            {
-                return false;
             }
             return true;
         }
 
-        AZStd::unique_ptr<SceneLoadRequest> ParseLoadSceneMessage(const rapidjson::Document& message)
+        // Mapping version 1: a placeholder box of `size` (statics at `position`, identity
+        // rotation). It becomes one visual of the shared box product, scaled per axis.
+        bool ParseBoxObjectSpec(const rapidjson::Value& value, bool isStatic, SceneObjectSpec& outSpec)
+        {
+            if (!ParseObjectIdentity(value, isStatic, outSpec))
+            {
+                return false;
+            }
+            AZStd::string shape;
+            float color[3];
+            VisualSpec box;
+            box.meshAssetId = BoxMeshAssetId;
+            // The color is part of the v1 schema but not applied: the box product has no
+            // labelled slot to target (the boxes render with its default material).
+            if (!ReadString(value, "shape", shape) || !ReadFloats(value, "size", box.scale) || !ReadFloats(value, "color", color))
+            {
+                return false;
+            }
+            if (isStatic && !ReadFloats(value, "position", box.position))
+            {
+                return false;
+            }
+            outSpec.visuals.push_back(AZStd::move(box));
+            return true;
+        }
+
+        bool ParseMaterialOverride(const rapidjson::Value& value, MaterialOverrideSpec& outMaterial)
+        {
+            if (!value.IsObject() || !ReadString(value, "slot", outMaterial.slot))
+            {
+                return false;
+            }
+            if (value.HasMember("base_color"))
+            {
+                if (!ReadFloats(value, "base_color", outMaterial.baseColor))
+                {
+                    return false;
+                }
+                outMaterial.hasBaseColor = true;
+            }
+            return ReadOptionalFloat(value, "roughness", outMaterial.hasRoughness, outMaterial.roughness) &&
+                ReadOptionalFloat(value, "metallic", outMaterial.hasMetallic, outMaterial.metallic);
+        }
+
+        // Mapping version 2: the visuals, each referencing a mesh_assets entry by id.
+        bool ParseMeshObjectSpec(const rapidjson::Value& value, bool isStatic,
+            const AZStd::unordered_set<AZStd::string>& meshAssetIds, SceneObjectSpec& outSpec)
+        {
+            if (!ParseObjectIdentity(value, isStatic, outSpec))
+            {
+                return false;
+            }
+            const rapidjson::Value::ConstMemberIterator visualsMember = value.FindMember("visuals");
+            if (visualsMember == value.MemberEnd() || !visualsMember->value.IsArray())
+            {
+                return false;
+            }
+            for (rapidjson::SizeType visualIndex = 0; visualIndex < visualsMember->value.Size(); ++visualIndex)
+            {
+                const rapidjson::Value& visualValue = visualsMember->value[visualIndex];
+                VisualSpec visual;
+                if (!visualValue.IsObject() || !ReadString(visualValue, "mesh_asset_id", visual.meshAssetId) ||
+                    meshAssetIds.find(visual.meshAssetId) == meshAssetIds.end() ||
+                    !ReadFloats(visualValue, "position", visual.position) ||
+                    !ReadFloats(visualValue, "rotation_xyzw", visual.rotationXyzw) ||
+                    !ReadFloats(visualValue, "scale", visual.scale))
+                {
+                    return false;
+                }
+                const rapidjson::Value::ConstMemberIterator materialsMember = visualValue.FindMember("materials");
+                if (materialsMember == visualValue.MemberEnd() || !materialsMember->value.IsArray())
+                {
+                    return false;
+                }
+                for (rapidjson::SizeType materialIndex = 0; materialIndex < materialsMember->value.Size(); ++materialIndex)
+                {
+                    MaterialOverrideSpec material;
+                    if (!ParseMaterialOverride(materialsMember->value[materialIndex], material))
+                    {
+                        return false;
+                    }
+                    visual.materials.push_back(AZStd::move(material));
+                }
+                outSpec.visuals.push_back(AZStd::move(visual));
+            }
+            return true;
+        }
+
+        // The shared geometry table: one entry per content-hashed mesh, unique by id.
+        bool ParseMeshAssets(const rapidjson::Value& message, SceneLoadRequest& request,
+            AZStd::unordered_set<AZStd::string>& outIds)
+        {
+            const rapidjson::Value::ConstMemberIterator member = message.FindMember("mesh_assets");
+            if (member == message.MemberEnd() || !member->value.IsArray())
+            {
+                BridgeLogError("Discarding load_scene message: mapping version 2 needs a 'mesh_assets' array");
+                return false;
+            }
+            for (rapidjson::SizeType index = 0; index < member->value.Size(); ++index)
+            {
+                const rapidjson::Value& value = member->value[index];
+                MeshAssetSpec meshAsset;
+                if (!value.IsObject() || !ReadString(value, "mesh_asset_id", meshAsset.meshAssetId) ||
+                    !ReadString(value, "o3de_product", meshAsset.o3deProduct) || meshAsset.o3deProduct.empty())
+                {
+                    BridgeLogError("Discarding load_scene message: mesh_assets entry %u violates the schema", index);
+                    return false;
+                }
+                const rapidjson::Value::ConstMemberIterator slotsMember = value.FindMember("material_slots");
+                if (slotsMember == value.MemberEnd() || !slotsMember->value.IsArray())
+                {
+                    BridgeLogError("Discarding load_scene message: mesh_assets entry %u has no material_slots array", index);
+                    return false;
+                }
+                for (rapidjson::SizeType slotIndex = 0; slotIndex < slotsMember->value.Size(); ++slotIndex)
+                {
+                    const rapidjson::Value& slot = slotsMember->value[slotIndex];
+                    if (!slot.IsString())
+                    {
+                        BridgeLogError("Discarding load_scene message: mesh_assets entry %u has a non-string slot", index);
+                        return false;
+                    }
+                    meshAsset.materialSlots.emplace_back(slot.GetString(), slot.GetStringLength());
+                }
+                if (!outIds.insert(meshAsset.meshAssetId).second)
+                {
+                    BridgeLogError("Discarding load_scene message: mesh_asset_id '%s' appears twice in mesh_assets",
+                        meshAsset.meshAssetId.c_str());
+                    return false;
+                }
+                request.meshAssets.push_back(AZStd::move(meshAsset));
+            }
+            return true;
+        }
+
+        AZStd::unique_ptr<SceneLoadRequest> ParseLoadSceneMessage(const rapidjson::Document& message, AZ::s32 mappingVersion)
         {
             AZStd::unique_ptr<SceneLoadRequest> request(new SceneLoadRequest());
+            request->mappingVersion = mappingVersion;
+
+            // Version 2 names its geometry once in mesh_assets; version 1 boxes all share the
+            // placeholder box product.
+            AZStd::unordered_set<AZStd::string> meshAssetIds;
+            if (mappingVersion >= 2)
+            {
+                if (!ParseMeshAssets(message, *request, meshAssetIds))
+                {
+                    return nullptr;
+                }
+            }
+            else
+            {
+                request->meshAssets.push_back(MeshAssetSpec{ BoxMeshAssetId, BoxModelProductPath, {} });
+            }
+            auto parseObject = [mappingVersion, &meshAssetIds](const rapidjson::Value& value, bool isStatic, SceneObjectSpec& spec)
+            {
+                return mappingVersion >= 2 ? ParseMeshObjectSpec(value, isStatic, meshAssetIds, spec)
+                                           : ParseBoxObjectSpec(value, isStatic, spec);
+            };
 
             const rapidjson::Value::ConstMemberIterator sceneIdMember = message.FindMember("scene_id");
             if (sceneIdMember != message.MemberEnd() && sceneIdMember->value.IsString())
@@ -168,7 +322,7 @@ namespace IsaacLabBridge
             for (rapidjson::SizeType index = 0; index < objectsMember->value.Size(); ++index)
             {
                 SceneObjectSpec spec;
-                if (!ParseSceneObjectSpec(objectsMember->value[index], false, spec))
+                if (!parseObject(objectsMember->value[index], false, spec))
                 {
                     BridgeLogError("Discarding load_scene message: objects entry %u violates the schema", index);
                     return nullptr;
@@ -185,7 +339,7 @@ namespace IsaacLabBridge
             for (rapidjson::SizeType index = 0; index < staticsMember->value.Size(); ++index)
             {
                 SceneObjectSpec spec;
-                if (!ParseSceneObjectSpec(staticsMember->value[index], true, spec))
+                if (!parseObject(staticsMember->value[index], true, spec))
                 {
                     BridgeLogError("Discarding load_scene message: statics entry %u violates the schema", index);
                     return nullptr;
@@ -352,6 +506,7 @@ namespace IsaacLabBridge
         // Main-thread half of the bridge: apply any load_scene the listener queued, then pull
         // the newest state frame and drive the scene entities with it.
         ProcessPendingSceneLoad();
+        m_stateMapper.Tick();
         ReadAndApplyState();
         ProcessPendingCameraView();
     }
@@ -386,7 +541,7 @@ namespace IsaacLabBridge
             request->sceneId.c_str(), request->objects.size(), request->statics.size());
 
         // Main thread: the mapper destroys any previous scene first (a repeated load_scene
-        // rebuilds from scratch), then spawns one entity per object and static.
+        // rebuilds from scratch), then spawns every object and static with its visuals.
         m_stateMapper.LoadScene(*request);
 
         // Re-open the state channel - the new scene may publish through a different file.
@@ -765,7 +920,7 @@ namespace IsaacLabBridge
                     " can spawn (the scene stays as it was)");
                 return true;
             }
-            AZStd::unique_ptr<SceneLoadRequest> request = ParseLoadSceneMessage(message);
+            AZStd::unique_ptr<SceneLoadRequest> request = ParseLoadSceneMessage(message, mappingVersion);
             if (request)
             {
                 QueuePendingSceneLoad(AZStd::move(request));
