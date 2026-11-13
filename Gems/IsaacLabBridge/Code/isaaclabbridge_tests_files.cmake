@@ -6,4 +6,6 @@
 
 set(FILES
     Tests/Clients/IsaacLabBridgeTest.cpp
+    Tests/Clients/LatencyStatsTest.cpp
+    Tests/Clients/SlotsIdentifierTest.cpp
 )
