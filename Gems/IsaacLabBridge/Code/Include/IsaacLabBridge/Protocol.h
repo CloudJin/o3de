@@ -20,9 +20,11 @@ namespace IsaacLabBridge::Protocol
     constexpr AZ::u32 StateFrameMagic = 0x53343342; //!< "B34S": header of every state frame.
 
     constexpr AZ::u16 ShmLayoutVersion = 1; //!< Layout version of the shared-memory state file.
-    //! Wire protocol version carried in every state frame. Version 2 repurposed the frame
-    //! header's trailing pad word as publishTimeMs.
-    constexpr AZ::u16 StateFrameVersion = 2;
+    //! Wire protocol version carried in every state frame and checked at the handshake.
+    //! Version 2 repurposed the frame header's trailing pad word as publishTimeMs. Version 3
+    //! keeps that frame layout and changes the control vocabulary: the handshake negotiates
+    //! the scene mapping version (see SupportedMappingVersions) and load_scene names it.
+    constexpr AZ::u16 StateFrameVersion = 3;
 
     constexpr AZ::u32 ObjectFlagVisible = 0x1; //!< Bit 0 of ObjectStateRecord::flags.
 
@@ -56,7 +58,7 @@ namespace IsaacLabBridge::Protocol
         AZ::u32 payloadBytes; //!< Wire size of the frame stored in this slot.
     };
 
-    // Mirrors STATE_HEADER_STRUCT ("<I H H Q d I I") of protocol version 2.
+    // Mirrors STATE_HEADER_STRUCT ("<I H H Q d I I") of protocol versions 2 and 3.
     struct StateFrameHeader
     {
         AZ::u32 magic; //!< StateFrameMagic.

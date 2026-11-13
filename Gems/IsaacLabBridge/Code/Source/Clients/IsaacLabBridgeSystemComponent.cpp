@@ -36,6 +36,36 @@ namespace IsaacLabBridge
         // isaaclab_o3de.bridge.protocol (snake_case field names, newline framing).
         constexpr AZ::s32 SupportedProtocolVersion = Protocol::StateFrameVersion;
 
+        // Scene mapping versions (isaaclab_o3de.scene_import.robot_mapping SUPPORTED_MAPPING_VERSIONS)
+        // this bridge can spawn: 1 = placeholder boxes. Independent of the protocol version -
+        // the handshake advertises the list and refuses a client that asks for anything else,
+        // so a scene the bridge cannot spawn fails at connect instead of dropping every frame.
+        constexpr AZ::s32 SupportedMappingVersions[] = { 1 };
+
+        bool IsSupportedMappingVersion(AZ::s32 mappingVersion)
+        {
+            for (const AZ::s32 supported : SupportedMappingVersions)
+            {
+                if (supported == mappingVersion)
+                {
+                    return true;
+                }
+            }
+            return false;
+        }
+
+        //! Reads an optional integer member; false when it is absent or not an integer.
+        bool ReadInt(const rapidjson::Value& owner, const char* key, AZ::s32& outValue)
+        {
+            const rapidjson::Value::ConstMemberIterator member = owner.FindMember(key);
+            if (member == owner.MemberEnd() || !member->value.IsInt())
+            {
+                return false;
+            }
+            outValue = member->value.GetInt();
+            return true;
+        }
+
         // How long a single socket poll waits before re-checking the stop flag. Every wait in
         // the listener uses this poll interval, so deactivation joins the thread within one
         // interval instead of blocking on a kernel socket call.
@@ -653,36 +683,67 @@ namespace IsaacLabBridge
             }
             BridgeLogInfo("Received handshake request from client '%s'", clientName);
 
-            AZ::s32 requestedProtocolVersion = SupportedProtocolVersion;
-            const rapidjson::Value::MemberIterator versionMember = message.FindMember("protocol_version");
-            if (versionMember != message.MemberEnd() && versionMember->value.IsInt())
+            // Protocol 3 handshake: the bridge answers with its OWN protocol version and the
+            // mapping versions it can spawn, and rejects (accepted:false + reason) a client whose
+            // protocol or requested mapping version it does not implement. Older bridges echoed
+            // the requested version and accepted everything, so a mismatched client connected
+            // fine and then had every frame dropped by the version gate in SceneStateReceiver.
+            AZ::s32 requestedProtocolVersion = 0;
+            const bool hasProtocolVersion = ReadInt(message, "protocol_version", requestedProtocolVersion);
+            AZ::s32 requestedMappingVersion = 0;
+            const bool hasMappingVersion = ReadInt(message, "mapping_version", requestedMappingVersion);
+
+            AZStd::string rejection;
+            if (!hasProtocolVersion)
             {
-                requestedProtocolVersion = versionMember->value.GetInt();
+                rejection = AZStd::string::format(
+                    "handshake_request carries no integer protocol_version; this bridge implements protocol %d",
+                    SupportedProtocolVersion);
             }
-            if (requestedProtocolVersion != SupportedProtocolVersion)
+            else if (requestedProtocolVersion != SupportedProtocolVersion)
             {
-                BridgeLogWarning("Handshake requested protocol version %d; this bridge implements %d",
+                rejection = AZStd::string::format(
+                    "client speaks protocol %d; this bridge implements protocol %d (rebuild the side that is behind)",
                     requestedProtocolVersion, SupportedProtocolVersion);
             }
+            else if (hasMappingVersion && !IsSupportedMappingVersion(requestedMappingVersion))
+            {
+                rejection = AZStd::string::format(
+                    "this bridge cannot spawn scene mapping version %d", requestedMappingVersion);
+            }
+            const bool accepted = rejection.empty();
+            if (!accepted)
+            {
+                BridgeLogError("Rejecting handshake from client '%s': %s", clientName, rejection.c_str());
+            }
 
-            // P0 echoes the requested version and accepts every handshake; the single-version
-            // Python client validates the echoed value on its side. Real version negotiation
-            // is deferred to P1.
             rapidjson::StringBuffer buffer;
             rapidjson::Writer<rapidjson::StringBuffer> writer(buffer);
             writer.StartObject();
             writer.Key("type");
             writer.String("handshake_response");
             writer.Key("protocol_version");
-            writer.Int(requestedProtocolVersion);
+            writer.Int(SupportedProtocolVersion);
+            writer.Key("mapping_versions");
+            writer.StartArray();
+            for (const AZ::s32 supported : SupportedMappingVersions)
+            {
+                writer.Int(supported);
+            }
+            writer.EndArray();
             writer.Key("server");
             writer.String("o3de");
             writer.Key("accepted");
-            writer.Bool(true);
+            writer.Bool(accepted);
+            if (!accepted)
+            {
+                writer.Key("reason");
+                writer.String(rejection.c_str(), static_cast<rapidjson::SizeType>(rejection.size()));
+            }
             writer.EndObject();
 
-            BridgeLogInfo("Sending handshake response (protocol_version=%d, server=o3de, accepted=true)",
-                requestedProtocolVersion);
+            BridgeLogInfo("Sending handshake response (protocol_version=%d, server=o3de, accepted=%s)",
+                SupportedProtocolVersion, accepted ? "true" : "false");
             AZStd::string response;
             response.assign(buffer.GetString(), buffer.GetSize());
             response.push_back('\n');
@@ -695,6 +756,15 @@ namespace IsaacLabBridge
             // entities must be created and activated on the main thread. Consumed, never
             // echoed or acknowledged - the Python side does not wait for a reply.
             BridgeLogInfo("Received load_scene message (%zu bytes); parsing the scene table", line.size());
+            AZ::s32 mappingVersion = 0;
+            if (!ReadInt(message, "mapping_version", mappingVersion) || !IsSupportedMappingVersion(mappingVersion))
+            {
+                // The handshake already refused unsupported versions; this guards a client
+                // that skipped it or sent a different version than it negotiated.
+                BridgeLogError("Discarding load_scene message: mapping_version is missing or not one this bridge"
+                    " can spawn (the scene stays as it was)");
+                return true;
+            }
             AZStd::unique_ptr<SceneLoadRequest> request = ParseLoadSceneMessage(message);
             if (request)
             {
