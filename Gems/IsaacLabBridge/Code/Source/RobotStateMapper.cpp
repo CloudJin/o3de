@@ -392,8 +392,11 @@ namespace IsaacLabBridge
         AZStd::vector<AZStd::pair<AZ::Render::MaterialAssignmentId, AZStd::string>> slots;
         for (const auto& label : labels)
         {
-            // Model-wide slot ids only: one override covers every LOD of that slot.
-            if (label.first.IsSlotIdOnly())
+            // Model-wide slot ids only: one override covers every LOD of that slot. Same test as
+            // MaterialAssignmentId::IsSlotIdOnly, spelled out on the public members because that
+            // function lives in the CommonFeatures static library this gem does not link.
+            if (label.first.m_lodIndex == AZ::Render::MaterialAssignmentId::NonLodIndex &&
+                label.first.m_materialSlotStableId != AZ::RPI::ModelMaterialSlot::InvalidStableId)
             {
                 slots.emplace_back(label.first, label.second);
             }
