@@ -82,6 +82,7 @@ namespace IsaacLabBridge
         m_pendingMaterials.clear();
         m_warnedUnknownIds.clear();
         m_appliedFrames = 0;
+        m_latency.Reset();
 
         // Ownership is the game entity context's: hand each entity back through the bus.
         // DestroyGameEntity deactivates immediately (the entity detaches from rendering
@@ -156,16 +157,7 @@ namespace IsaacLabBridge
             // Both clocks are the same machine's wall clock, truncated to 32 bits: unsigned
             // subtraction is wrap-safe, and the publish stamp predates this apply.
             const AZ::u32 latencyMs = static_cast<AZ::u32>(WallClockMs()) - publishTimeMs;
-            if (m_latency.m_count == 0 || latencyMs < m_latency.m_minMs)
-            {
-                m_latency.m_minMs = latencyMs;
-            }
-            if (m_latency.m_count == 0 || latencyMs > m_latency.m_maxMs)
-            {
-                m_latency.m_maxMs = latencyMs;
-            }
-            m_latency.m_sumMs += latencyMs;
-            ++m_latency.m_count;
+            m_latency.Record(latencyMs);
         }
 
         for (size_t recordIndex = 0; recordIndex < recordCount; ++recordIndex)
@@ -222,14 +214,14 @@ namespace IsaacLabBridge
         // state channel is flowing without per-frame log spam.
         if (m_appliedFrames == 1 || m_appliedFrames % 300 == 0)
         {
-            if (m_latency.m_count > 0)
+            if (!m_latency.Empty())
             {
                 BridgeLogInfo("Applied state frame %llu (sim time %.3f s, %zu object(s), %llu frame(s) applied);"
-                    " publish-to-apply latency over %llu frame(s): min %u ms, mean %.1f ms, max %u ms",
+                    " publish-to-apply latency over %llu frame(s): min %u ms, median %.1f ms, p95 %.1f ms, mean %.1f ms, max %u ms",
                     static_cast<unsigned long long>(sequence), simTime, recordCount,
-                    static_cast<unsigned long long>(m_appliedFrames), static_cast<unsigned long long>(m_latency.m_count),
-                    m_latency.m_minMs, static_cast<double>(m_latency.m_sumMs) / static_cast<double>(m_latency.m_count),
-                    m_latency.m_maxMs);
+                    static_cast<unsigned long long>(m_appliedFrames),
+                    static_cast<unsigned long long>(m_latency.Count()),
+                    m_latency.Min(), m_latency.Median(), m_latency.P95(), m_latency.Mean(), m_latency.Max());
             }
             else
             {
@@ -237,7 +229,7 @@ namespace IsaacLabBridge
                     static_cast<unsigned long long>(sequence), simTime, recordCount,
                     static_cast<unsigned long long>(m_appliedFrames));
             }
-            m_latency = LatencyWindow{};
+            m_latency.Reset();
         }
     }
 

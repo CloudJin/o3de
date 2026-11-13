@@ -16,6 +16,7 @@
 #include <AzCore/std/string/string.h>
 #include <AzCore/std/containers/vector.h>
 
+#include <IsaacLabBridge/LatencyStats.h>
 #include <IsaacLabBridge/Protocol.h>
 
 namespace IsaacLabBridge
@@ -207,14 +208,8 @@ namespace IsaacLabBridge
         AZStd::unordered_set<AZ::s32> m_warnedUnknownIds; //!< Anti-spam: one unknown-id warning per id.
         AZ::u64 m_appliedFrames = 0; //!< Total frames applied since the last LoadScene (liveness log).
 
-        //! Publish-to-apply latency [ms] of the stamped frames applied since the last liveness line.
-        struct LatencyWindow
-        {
-            AZ::u32 m_minMs = 0;
-            AZ::u32 m_maxMs = 0;
-            AZ::u64 m_sumMs = 0;
-            AZ::u64 m_count = 0;
-        };
-        LatencyWindow m_latency;
+        //! Publish-to-apply latency of the stamped frames applied since the last liveness line
+        //! (and since the last Clear / LoadScene).
+        LatencyStats m_latency;
     };
 } // namespace IsaacLabBridge
