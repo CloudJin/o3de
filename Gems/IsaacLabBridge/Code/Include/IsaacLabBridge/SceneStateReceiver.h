@@ -63,6 +63,7 @@ namespace IsaacLabBridge
         {
             AZ::u64 sequence = 0; //!< Frame sequence number.
             double simTime = 0.0; //!< Frame simulation time stamp, in seconds.
+            AZ::u32 publishTimeMs = 0; //!< Publisher wall clock (low 32 bits of epoch ms); 0 = not stamped.
             AZStd::vector<Protocol::ObjectStateRecord> records; //!< Decoded per-object records, wire order.
         };
 

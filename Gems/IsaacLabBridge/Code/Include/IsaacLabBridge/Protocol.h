@@ -20,7 +20,9 @@ namespace IsaacLabBridge::Protocol
     constexpr AZ::u32 StateFrameMagic = 0x53343342; //!< "B34S": header of every state frame.
 
     constexpr AZ::u16 ShmLayoutVersion = 1; //!< Layout version of the shared-memory state file.
-    constexpr AZ::u16 StateFrameVersion = 1; //!< Wire protocol version carried in every state frame.
+    //! Wire protocol version carried in every state frame. Version 2 repurposed the frame
+    //! header's trailing pad word as publishTimeMs.
+    constexpr AZ::u16 StateFrameVersion = 2;
 
     constexpr AZ::u32 ObjectFlagVisible = 0x1; //!< Bit 0 of ObjectStateRecord::flags.
 
@@ -54,7 +56,7 @@ namespace IsaacLabBridge::Protocol
         AZ::u32 payloadBytes; //!< Wire size of the frame stored in this slot.
     };
 
-    // Mirrors STATE_HEADER_STRUCT ("<I H H Q d I I").
+    // Mirrors STATE_HEADER_STRUCT ("<I H H Q d I I") of protocol version 2.
     struct StateFrameHeader
     {
         AZ::u32 magic; //!< StateFrameMagic.
@@ -63,7 +65,10 @@ namespace IsaacLabBridge::Protocol
         AZ::u64 sequence; //!< Monotonic frame sequence number.
         double simTime; //!< Simulation time stamp of the snapshot, in seconds.
         AZ::u32 objectCount; //!< Number of ObjectStateRecord entries that follow.
-        AZ::u32 pad; //!< Future expansion; senders write zero, readers must ignore.
+        //! Low 32 bits of the publisher's Unix-epoch wall clock, in milliseconds, when the frame
+        //! was assembled; 0 = not stamped. Both ends share one machine, so the receiver measures
+        //! publish-to-apply latency as (now - publishTimeMs) in wrapping u32 arithmetic.
+        AZ::u32 publishTimeMs;
     };
 
     // Mirrors OBJECT_RECORD_STRUCT ("<i 3f 4f I"). object_id is a SIGNED 32-bit integer:

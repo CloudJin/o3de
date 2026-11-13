@@ -366,6 +366,7 @@ namespace IsaacLabBridge
         // Commit: only now does the frame exist for the caller.
         outFrame.sequence = frameHeader->sequence;
         outFrame.simTime = frameHeader->simTime;
+        outFrame.publishTimeMs = frameHeader->publishTimeMs;
         m_lastSequence = frameHeader->sequence;
         m_gateArmed = true;
 

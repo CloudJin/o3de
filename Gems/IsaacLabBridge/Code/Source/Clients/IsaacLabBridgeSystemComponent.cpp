@@ -34,7 +34,7 @@ namespace IsaacLabBridge
 
         // Wire protocol version this bridge implements; must stay in sync with
         // isaaclab_o3de.bridge.protocol (snake_case field names, newline framing).
-        constexpr AZ::s32 SupportedProtocolVersion = 1;
+        constexpr AZ::s32 SupportedProtocolVersion = Protocol::StateFrameVersion;
 
         // How long a single socket poll waits before re-checking the stop flag. Every wait in
         // the listener uses this poll interval, so deactivation joins the thread within one
@@ -397,8 +397,8 @@ namespace IsaacLabBridge
         const SceneStateReceiver::ReadResult result = m_stateReceiver.ReadLatest(m_latestFrame);
         if (result == SceneStateReceiver::ReadResult::FrameRead)
         {
-            m_stateMapper.Apply(
-                m_latestFrame.records.data(), m_latestFrame.records.size(), m_latestFrame.sequence, m_latestFrame.simTime);
+            m_stateMapper.Apply(m_latestFrame.records.data(), m_latestFrame.records.size(), m_latestFrame.sequence,
+                m_latestFrame.simTime, m_latestFrame.publishTimeMs);
         }
         // NoNewFrame and DroppedFrame stay silent here: the receiver already logs drops once
         // per episode, and an idle or torn writer must not spam the log once per frame.

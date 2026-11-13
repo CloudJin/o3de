@@ -91,8 +91,11 @@ namespace IsaacLabBridge
         //! Applies one decoded state frame: per record, looks the object up by id and sets its
         //! world transform (position and xyzw quaternion pass through unchanged), and shows or
         //! hides its mesh to follow the record's ObjectFlagVisible bit. Unknown ids log one
-        //! warning per id per scene and are otherwise ignored - never a rebuild.
-        void Apply(const Protocol::ObjectStateRecord* records, size_t recordCount, AZ::u64 sequence, double simTime);
+        //! warning per id per scene and are otherwise ignored - never a rebuild. A non-zero
+        //! publishTimeMs feeds the publish-to-apply latency statistics the periodic liveness
+        //! line reports.
+        void Apply(const Protocol::ObjectStateRecord* records, size_t recordCount, AZ::u64 sequence, double simTime,
+            AZ::u32 publishTimeMs = 0);
 
         //! Destroys every spawned entity and clears all mappings. Idempotent.
         void Clear();
@@ -122,5 +125,15 @@ namespace IsaacLabBridge
         AZStd::unordered_map<AZ::s32, MappedObject> m_objectsById; //!< State-driven objects by id.
         AZStd::unordered_set<AZ::s32> m_warnedUnknownIds; //!< Anti-spam: one unknown-id warning per id.
         AZ::u64 m_appliedFrames = 0; //!< Total frames applied since the last LoadScene (liveness log).
+
+        //! Publish-to-apply latency [ms] of the stamped frames applied since the last liveness line.
+        struct LatencyWindow
+        {
+            AZ::u32 m_minMs = 0;
+            AZ::u32 m_maxMs = 0;
+            AZ::u64 m_sumMs = 0;
+            AZ::u64 m_count = 0;
+        };
+        LatencyWindow m_latency;
     };
 } // namespace IsaacLabBridge
