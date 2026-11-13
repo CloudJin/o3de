@@ -323,6 +323,7 @@ namespace IsaacLabBridge
         // the newest state frame and drive the scene entities with it.
         ProcessPendingSceneLoad();
         ReadAndApplyState();
+        ProcessPendingCameraView();
     }
 
     void IsaacLabBridgeSystemComponent::QueuePendingSceneLoad(AZStd::unique_ptr<SceneLoadRequest> request)
@@ -769,6 +770,28 @@ namespace IsaacLabBridge
             return;
         }
 
+        // Listener thread: entity lookups and transform writes belong to the main thread, so
+        // the view is parked and applied by ProcessPendingCameraView on the next tick. Only
+        // the newest view matters - an unconsumed older one is simply replaced.
+        AZStd::lock_guard<AZStd::mutex> lock(m_pendingCameraViewMutex);
+        m_pendingCameraView = CameraView{ eye, target };
+    }
+
+    void IsaacLabBridgeSystemComponent::ProcessPendingCameraView()
+    {
+        AZStd::optional<CameraView> pending;
+        {
+            AZStd::lock_guard<AZStd::mutex> lock(m_pendingCameraViewMutex);
+            pending = AZStd::move(m_pendingCameraView);
+            m_pendingCameraView.reset();
+        }
+        if (!pending)
+        {
+            return;
+        }
+        const AZ::Vector3& eye = pending->m_eye;
+        const AZ::Vector3& target = pending->m_target;
+
         // The DefaultLevel camera is named "Camera"; the fly-camera input component reads
         // the world transform back every tick, so an external SetWorldTM sticks (no internal
         // pose state to snap back from). CreateLookAt points the local +Y (camera forward)
@@ -791,9 +814,14 @@ namespace IsaacLabBridge
 
         const AZ::Transform view = AZ::Transform::CreateLookAt(eye, target);
         AZ::TransformBus::Event(cameraId, &AZ::TransformBus::Events::SetWorldTM, view);
-        BridgeLogInfo(
-            "Viewport camera moved to eye (%.2f, %.2f, %.2f) looking at (%.2f, %.2f, %.2f)",
-            eye.GetX(), eye.GetY(), eye.GetZ(), target.GetX(), target.GetY(), target.GetZ());
+        ++m_appliedCameraViews;
+        if (m_appliedCameraViews == 1 || m_appliedCameraViews % 300 == 0)
+        {
+            BridgeLogInfo(
+                "Viewport camera moved to eye (%.2f, %.2f, %.2f) looking at (%.2f, %.2f, %.2f) (%llu move(s) applied)",
+                eye.GetX(), eye.GetY(), eye.GetZ(), target.GetX(), target.GetY(), target.GetZ(),
+                static_cast<unsigned long long>(m_appliedCameraViews));
+        }
     }
 
     bool IsaacLabBridgeSystemComponent::SendControlMessage(AZSOCKET connectionSocket, const AZStd::string& message)

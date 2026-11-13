@@ -10,10 +10,12 @@
 
 #include <AzCore/Component/Component.h>
 #include <AzCore/Component/TickBus.h>
+#include <AzCore/Math/Vector3.h>
 #include <AzCore/Socket/AzSocket.h>
 #include <AzCore/std/parallel/atomic.h>
 #include <AzCore/std/parallel/mutex.h>
 #include <AzCore/std/parallel/thread.h>
+#include <AzCore/std/optional.h>
 #include <AzCore/std/smart_ptr/unique_ptr.h>
 #include <AzCore/std/string/string.h>
 #include <IsaacLabBridge/IsaacLabBridgeBus.h>
@@ -112,6 +114,16 @@ namespace IsaacLabBridge
         void ReadAndApplyState();
         void QueuePendingSceneLoad(AZStd::unique_ptr<SceneLoadRequest> request);
 
+        // set_camera_view is parsed on the listener thread and parked (newest wins); the main
+        // thread moves the camera entity on the next tick. Camera follow sends one view per
+        // published frame, so the move is logged on the first and every 300th application only.
+        struct CameraView
+        {
+            AZ::Vector3 m_eye;
+            AZ::Vector3 m_target;
+        };
+        void ProcessPendingCameraView();
+
         AZStd::thread m_listenerThread;
         AZStd::atomic_bool m_stopRequested{ false };
 
@@ -131,6 +143,10 @@ namespace IsaacLabBridge
         //! by the main thread in ReadAndApplyState, because the sequence gate it clears is
         //! receiver state owned by the main thread.
         AZStd::atomic_bool m_sceneResetRequested{ false };
+
+        AZStd::mutex m_pendingCameraViewMutex; //!< Guards m_pendingCameraView across threads.
+        AZStd::optional<CameraView> m_pendingCameraView; //!< Newest set_camera_view awaiting the main thread.
+        AZ::u64 m_appliedCameraViews = 0; //!< Main thread only: camera moves applied (log rate limit).
 
         AZStd::mutex m_pendingLoadSceneMutex; //!< Guards m_pendingLoadScene across threads.
         AZStd::unique_ptr<SceneLoadRequest> m_pendingLoadScene; //!< Parsed load_scene awaiting the main thread.
