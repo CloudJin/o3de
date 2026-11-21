@@ -251,3 +251,71 @@ if(PAL_TRAIT_BUILD_TESTS_SUPPORTED)
         endif()
     endif()
 endif()
+
+################################################################################
+# N01 in-process Python 3.12 host (Windows only). New target; does not replace
+# the existing IsaacLabBridge game module / IsaacLabBridge.dll.
+################################################################################
+if(WIN32)
+    if(NOT ISAACLAB_PYTHON_ROOT)
+        message(FATAL_ERROR "ISAACLAB_PYTHON_ROOT must be set to the Lab Python 3.12 root (the uv cpython-3.12 directory containing include/ and libs/python312.lib).")
+    endif()
+    set(_isaaclab_python_include "${ISAACLAB_PYTHON_ROOT}/include")
+    set(_isaaclab_python_lib "${ISAACLAB_PYTHON_ROOT}/libs/python312.lib")
+    if(NOT EXISTS "${_isaaclab_python_include}/Python.h")
+        message(FATAL_ERROR "ISAACLAB_PYTHON_ROOT is missing include/Python.h: ${ISAACLAB_PYTHON_ROOT}")
+    endif()
+    if(NOT EXISTS "${_isaaclab_python_lib}")
+        message(FATAL_ERROR "ISAACLAB_PYTHON_ROOT is missing libs/python312.lib: ${ISAACLAB_PYTHON_ROOT}")
+    endif()
+
+    ly_add_target(
+        NAME ${gem_name}.NativeHost MODULE
+        NAMESPACE Gem
+        OUTPUT_NAME isaaclab_o3de_native
+        FILES_CMAKE
+            isaaclabbridge_host_files.cmake
+        INCLUDE_DIRECTORIES
+            PRIVATE
+                Source
+                Include
+                ${_isaaclab_python_include}
+        BUILD_DEPENDENCIES
+            PRIVATE
+                Gem::${gem_name}.Private.Object
+                AZ::AzCore
+                AZ::AzFramework
+                AZ::AzFramework.NativeUI
+                AZ::AzGameFramework
+                Gem::Atom_Bootstrap.Headers
+                Gem::Atom_RPI.Public
+                Legacy::CryCommon
+    )
+
+    # Force a dedicated output folder so the .pyd is never written next to
+    # the engine python3.dll (CPython 3.10) in bin/profile.
+    set(_host_out "${CMAKE_BINARY_DIR}/bin/host_profile")
+    set(_host_target "${gem_name}.NativeHost")
+    set_target_properties(${_host_target} PROPERTIES
+        RUNTIME_OUTPUT_DIRECTORY "${_host_out}"
+        LIBRARY_OUTPUT_DIRECTORY "${_host_out}"
+        ARCHIVE_OUTPUT_DIRECTORY "${_host_out}"
+        PDB_OUTPUT_DIRECTORY "${_host_out}"
+        PREFIX ""
+        SUFFIX ".pyd"
+        OUTPUT_NAME "isaaclab_o3de_native"
+    )
+    foreach(_cfg DEBUG RELEASE RELWITHDEBINFO MINSIZEREL PROFILE debug release RelWithDebInfo MinSizeRel profile)
+        set_target_properties(${_host_target} PROPERTIES
+            RUNTIME_OUTPUT_DIRECTORY_${_cfg} "${_host_out}"
+            LIBRARY_OUTPUT_DIRECTORY_${_cfg} "${_host_out}"
+            ARCHIVE_OUTPUT_DIRECTORY_${_cfg} "${_host_out}"
+            PDB_OUTPUT_DIRECTORY_${_cfg} "${_host_out}"
+        )
+    endforeach()
+
+    target_link_libraries(${_host_target} PRIVATE "${_isaaclab_python_lib}")
+    target_include_directories(${_host_target} PRIVATE "${_isaaclab_python_include}")
+    # The extension must import python312.dll (Lab 3.12), never the engine python310.dll.
+    target_compile_definitions(${_host_target} PRIVATE ISAACLAB_O3DE_NATIVE_HOST=1)
+endif()
