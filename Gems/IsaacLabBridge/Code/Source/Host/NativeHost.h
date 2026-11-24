@@ -7,13 +7,21 @@
  */
 #pragma once
 
+#include <AzCore/Component/EntityId.h>
+#include <AzCore/std/containers/unordered_map.h>
+#include <AzCore/std/containers/vector.h>
+#include <AzCore/std/parallel/atomic.h>
 #include <AzCore/std/string/string.h>
+#include <AzFramework/Spawnable/RootSpawnableInterface.h>
+
+#include <cstdint>
 
 namespace IsaacLabBridge::Host
 {
     //! In-process Atom/Game host used by the Lab Python 3.12 extension.
     //! Does not activate IsaacLabBridgeSystemComponent (no TCP listener, no pose shm).
     class NativeHost
+        : public AzFramework::RootSpawnableNotificationBus::Handler
     {
     public:
         struct CreateParams
@@ -25,16 +33,49 @@ namespace IsaacLabBridge::Host
             AZStd::string logPath;
         };
 
+        struct SubmitReceipt
+        {
+            std::int64_t frameId = -1;
+            unsigned acceptedCount = 0;
+            unsigned copiedBytes = 0;
+        };
+
+        struct TickReceipt
+        {
+            std::int64_t lastAppliedFrameId = -1;
+            unsigned appliedCount = 0;
+            bool closeRequested = false;
+        };
+
+        static constexpr float QuatNormTolerance = 1.0e-4f;
+        static constexpr unsigned ReadyTickLimit = 300;
+
         static NativeHost& Instance();
 
         //! Starts GameApplication, loads CrySystem from the existing profile bin by absolute path,
         //! and queues LoadLevel isaaclabempty via the project's cached autoexec.cfg.
         bool Create(const CreateParams& params, AZStd::string& error);
 
-        //! One launcher-equivalent frame: pump Windows messages, TickSystem, ISystem pre/tick/post.
+        //! One launcher-equivalent frame: pump Windows messages, apply any pending transforms,
+        //! TickSystem, ISystem pre/tick/post.
         bool Tick(AZStd::string& error);
 
         bool LoadMinScene(AZStd::string& error);
+
+        //! Wait for the latest root-spawnable generation to become ready, then create probe entities
+        //! for the supplied stable int64 ids. May be called once per open context.
+        bool LoadScene(const std::int64_t* ids, size_t count, AZStd::string& error);
+
+        bool UpdateTransforms(
+            std::int64_t frameId,
+            const std::int64_t* ids,
+            const float* positions,
+            const float* quaternions,
+            size_t count,
+            SubmitReceipt& receipt,
+            AZStd::string& error);
+
+        bool GetWorldTransforms(const std::int64_t* ids, size_t count, float* matrices4x4, AZStd::string& error) const;
 
         //! Launcher shutdown order: Release ISystem, GameApplication::Stop, unload CrySystem.
         void Close();
@@ -44,6 +85,15 @@ namespace IsaacLabBridge::Host
         void* WindowHandle() const;
         unsigned TickCount() const { return m_tickCount; }
         bool LevelRequested() const { return m_levelRequested; }
+        bool SceneReady() const { return m_sceneReady.load(); }
+        std::uint32_t SceneGeneration() const { return m_assignedGeneration.load(); }
+        bool SceneLoaded() const { return m_sceneLoaded; }
+        const TickReceipt& LastTickReceipt() const { return m_lastTickReceipt; }
+
+        // AzFramework::RootSpawnableNotifications
+        void OnRootSpawnableAssigned(AZ::Data::Asset<AzFramework::Spawnable> rootSpawnable, std::uint32_t generation) override;
+        void OnRootSpawnableReady(AZ::Data::Asset<AzFramework::Spawnable> rootSpawnable, std::uint32_t generation) override;
+        void OnRootSpawnableReleased(std::uint32_t generation) override;
 
     private:
         NativeHost() = default;
@@ -52,11 +102,33 @@ namespace IsaacLabBridge::Host
         NativeHost& operator=(const NativeHost&) = delete;
 
         void Shutdown();
+        void DestroyProbeEntities();
+        void ClearPending();
+        bool WaitForFinalGenerationReady(AZStd::string& error);
+        bool EnsureBoundGenerationReady(AZStd::string& error) const;
+        bool ApplyPendingTransforms(AZStd::string& error);
 
         bool m_open = false;
         bool m_levelRequested = false;
+        bool m_busConnected = false;
+        bool m_sceneLoaded = false;
         unsigned m_tickCount = 0;
         AZStd::string m_profileBinPath;
         AZStd::string m_cacheRoot;
+
+        AZStd::atomic<std::uint32_t> m_assignedGeneration{ 0 };
+        AZStd::atomic<bool> m_hasAssigned{ false };
+        AZStd::atomic<bool> m_sceneReady{ false };
+        std::uint32_t m_boundGeneration = 0;
+
+        AZStd::unordered_map<std::int64_t, AZ::EntityId> m_entities;
+
+        bool m_pendingOccupied = false;
+        std::int64_t m_pendingFrameId = -1;
+        std::int64_t m_lastAcceptedFrameId = -1;
+        AZStd::vector<std::int64_t> m_pendingIds;
+        AZStd::vector<float> m_pendingPositions;
+        AZStd::vector<float> m_pendingQuaternions;
+        TickReceipt m_lastTickReceipt{};
     };
 }
