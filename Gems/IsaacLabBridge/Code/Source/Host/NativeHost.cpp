@@ -51,6 +51,7 @@
 #include <Atom/Bootstrap/DefaultWindowBus.h>
 
 #include <ISystem.h>
+#include <IConsole.h>
 
 #include <cmath>
 #include <limits>
@@ -171,6 +172,8 @@ namespace IsaacLabBridge::Host
         }
 
         m_profileBinPath = params.profileBinPath;
+        m_captureDirectory = params.logPath;
+        m_captureState = "idle";
         m_levelRequested = false;
         m_tickCount = 0;
         m_sceneLoaded = false;
@@ -1084,6 +1087,170 @@ namespace IsaacLabBridge::Host
         return true;
     }
 
+
+    bool NativeHost::RequestFrameCapture(const AZStd::string& fileName, AZStd::string& result, AZStd::string& error)
+    {
+        if (!m_open || !EnsureBoundGenerationReady(error))
+        {
+            if (error.empty()) { error = "host is not open"; }
+            return false;
+        }
+        if (m_captureState == "pending")
+        {
+            error = "one capture is already pending";
+            return false;
+        }
+        if (m_captureDirectory.empty() || fileName.size() < 5 || fileName.size() > 80 ||
+            (fileName.substr(fileName.size() - 4) != ".ppm" && fileName.substr(fileName.size() - 4) != ".dds") ||
+            fileName.find_first_not_of("abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789_-.") != AZStd::string::npos)
+        {
+            error = "capture requires a .ppm/.dds basename and explicit host log_path";
+            return false;
+        }
+        const HWND window = static_cast<HWND>(WindowHandle());
+        DWORD owner = 0;
+        if (!window || !IsWindow(window) || !GetWindowThreadProcessId(window, &owner) || owner != GetCurrentProcessId())
+        {
+            error = "native capture window is not owned by this process";
+            return false;
+        }
+        bool canCapture = false;
+        AZ::Render::FrameCaptureRequestBus::BroadcastResult(canCapture, &AZ::Render::FrameCaptureRequests::CanCapture);
+        if (!canCapture)
+        {
+            error = "capture unavailable: Atom readback handler or RHI is not ready";
+            return false;
+        }
+        m_capturePath = (AZ::IO::Path(m_captureDirectory) / fileName).LexicallyNormal().String();
+        if (GetFileAttributesA(m_capturePath.c_str()) != INVALID_FILE_ATTRIBUTES || GetLastError() != ERROR_FILE_NOT_FOUND)
+        {
+            error = "capture requires a new file in an existing log directory";
+            return false;
+        }
+        LARGE_INTEGER qpc{};
+        QueryPerformanceCounter(&qpc);
+        m_captureRequestQpc = qpc.QuadPart;
+        m_captureCompletionQpc = 0;
+        m_captureRequestTick = m_tickCount;
+        m_captureCompletionTick = 0;
+        m_captureSourceFrame = m_lastTickReceipt.lastAppliedFrameId;
+        m_captureGeneration = m_boundGeneration;
+        m_captureInfo.clear();
+        AZ::Render::FrameCaptureOutcome outcome = AZ::Failure(AZ::Render::FrameCaptureError{});
+        AZ::Render::FrameCaptureRequestBus::BroadcastResult(outcome,
+            &AZ::Render::FrameCaptureRequests::CaptureScreenshotForWindow, m_capturePath, WindowHandle());
+        if (!outcome.IsSuccess())
+        {
+            error = "capture unavailable: " + outcome.GetError().m_errorMessage;
+            return false;
+        }
+        m_captureId = outcome.GetValue();
+        ++m_captureSerial;
+        m_captureState = "pending";
+        AZ::Render::FrameCaptureNotificationBus::Handler::BusConnect(m_captureId);
+        return GetFrameCaptureStatus(result, error);
+    }
+
+    void NativeHost::OnFrameCaptureFinished(AZ::Render::FrameCaptureResult result, const AZStd::string& info)
+    {
+        LARGE_INTEGER qpc{};
+        QueryPerformanceCounter(&qpc);
+        m_captureCompletionQpc = qpc.QuadPart;
+        m_captureCompletionTick = m_tickCount;
+        m_captureState = result == AZ::Render::FrameCaptureResult::Success ? "success" : "failed";
+        m_captureInfo = info;
+        AZ::Render::FrameCaptureNotificationBus::Handler::BusDisconnect();
+    }
+
+    bool NativeHost::GetFrameCaptureStatus(AZStd::string& result, AZStd::string& error) const
+    {
+        if (!m_open)
+        {
+            error = "host is not open";
+            return false;
+        }
+        rapidjson::StringBuffer buffer;
+        rapidjson::Writer<rapidjson::StringBuffer> w(buffer);
+        w.StartObject();
+        w.Key("state"); w.String(m_captureState.c_str());
+        w.Key("path"); w.String(m_capturePath.c_str());
+        w.Key("info"); w.String(m_captureInfo.c_str());
+        w.Key("serial"); w.Uint64(m_captureSerial);
+        w.Key("capture_id"); w.Uint(m_captureId);
+        w.Key("pid"); w.Uint(GetCurrentProcessId());
+        w.Key("hwnd"); w.Uint64(reinterpret_cast<std::uintptr_t>(WindowHandle()));
+        w.Key("generation"); w.Uint(m_captureGeneration);
+        w.Key("source_frame_id"); w.Int64(m_captureSourceFrame);
+        w.Key("request_tick"); w.Uint(m_captureRequestTick);
+        w.Key("completion_tick"); w.Uint(m_captureCompletionTick);
+        w.Key("request_qpc"); w.Int64(m_captureRequestQpc);
+        w.Key("completion_qpc"); w.Int64(m_captureCompletionQpc);
+        w.EndObject();
+        result.assign(buffer.GetString(), buffer.GetSize());
+        return true;
+    }
+
+    bool NativeHost::RemoteConsole(bool disable, AZStd::string& result, AZStd::string& error)
+    {
+        auto* console = AZ::Interface<AZ::IConsole>::Get();
+        auto* remote = s_system ? s_system->GetIRemoteConsole() : nullptr;
+        if (!m_open || !console || !remote)
+        {
+            error = "native RemoteConsole interface is unavailable";
+            return false;
+        }
+        bool beforeEnabled = false;
+        int port = 0;
+        if (console->GetCvarValue("log_EnableRemoteConsole", beforeEnabled) != AZ::GetValueResult::Success ||
+            console->GetCvarValue("log_RemoteConsolePort", port) != AZ::GetValueResult::Success)
+        {
+            error = "native RemoteConsole CVars are unavailable";
+            return false;
+        }
+        const bool beforeStarted = remote->IsStarted();
+        if (disable)
+        {
+            auto command = console->PerformCommand("log_EnableRemoteConsole false");
+            if (!command.IsSuccess())
+            {
+                error = "host RemoteConsole disable command failed";
+                return false;
+            }
+            remote->Update();
+        }
+        bool afterEnabled = true;
+        if (console->GetCvarValue("log_EnableRemoteConsole", afterEnabled) != AZ::GetValueResult::Success)
+        {
+            error = "cannot verify host RemoteConsole CVar";
+            return false;
+        }
+        const bool afterStarted = remote->IsStarted();
+        if (disable && (afterEnabled || afterStarted))
+        {
+            error = "host RemoteConsole disable did not take effect";
+            return false;
+        }
+        LARGE_INTEGER qpc{};
+        QueryPerformanceCounter(&qpc);
+        rapidjson::StringBuffer buffer;
+        rapidjson::Writer<rapidjson::StringBuffer> w(buffer);
+        w.StartObject();
+        w.Key("pid"); w.Uint(GetCurrentProcessId());
+        w.Key("tick"); w.Uint(m_tickCount);
+        w.Key("qpc"); w.Int64(qpc.QuadPart);
+        w.Key("system"); w.Uint64(reinterpret_cast<std::uintptr_t>(s_system));
+        w.Key("remote_console"); w.Uint64(reinterpret_cast<std::uintptr_t>(remote));
+        w.Key("port"); w.Int(port);
+        w.Key("disable_requested"); w.Bool(disable);
+        w.Key("before_enabled"); w.Bool(beforeEnabled);
+        w.Key("before_started"); w.Bool(beforeStarted);
+        w.Key("after_enabled"); w.Bool(afterEnabled);
+        w.Key("after_started"); w.Bool(afterStarted);
+        w.EndObject();
+        result.assign(buffer.GetString(), buffer.GetSize());
+        return true;
+    }
+
     void NativeHost::Close()
     {
         Shutdown();
@@ -1091,6 +1258,11 @@ namespace IsaacLabBridge::Host
 
     void NativeHost::Shutdown()
     {
+        AZ::Render::FrameCaptureNotificationBus::Handler::BusDisconnect();
+        if (m_captureState == "pending")
+        {
+            m_captureState = "cancelled";
+        }
         DestroyProbeEntities();
         ClearPending();
         m_lastAcceptedFrameId = -1;

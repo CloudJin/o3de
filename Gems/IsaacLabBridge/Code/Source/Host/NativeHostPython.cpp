@@ -347,6 +347,32 @@ extern "C"
         return PyUnicode_FromStringAndSize(result.data(), static_cast<Py_ssize_t>(result.size()));
     }
 
+
+    static PyObject* NativeRequestFrameCapture(PyObject*, PyObject* args)
+    {
+        const char* fileName = nullptr;
+        if (!PyArg_ParseTuple(args, "s:request_frame_capture", &fileName)) { return nullptr; }
+        AZStd::string result, error;
+        if (!IsaacLabBridge::Host::NativeHost::Instance().RequestFrameCapture(fileName, result, error)) { return RaiseRuntime(error); }
+        return PyUnicode_FromStringAndSize(result.data(), static_cast<Py_ssize_t>(result.size()));
+    }
+
+    static PyObject* NativeFrameCaptureStatus(PyObject*, PyObject*)
+    {
+        AZStd::string result, error;
+        if (!IsaacLabBridge::Host::NativeHost::Instance().GetFrameCaptureStatus(result, error)) { return RaiseRuntime(error); }
+        return PyUnicode_FromStringAndSize(result.data(), static_cast<Py_ssize_t>(result.size()));
+    }
+
+    static PyObject* NativeRemoteConsole(PyObject*, PyObject* args)
+    {
+        int disable = 0;
+        if (!PyArg_ParseTuple(args, "|p:remote_console", &disable)) { return nullptr; }
+        AZStd::string result, error;
+        if (!IsaacLabBridge::Host::NativeHost::Instance().RemoteConsole(disable != 0, result, error)) { return RaiseRuntime(error); }
+        return PyUnicode_FromStringAndSize(result.data(), static_cast<Py_ssize_t>(result.size()));
+    }
+
     static PyObject* NativeUpdateTransforms(PyObject*, PyObject* args, PyObject* kwargs)
     {
         static const char* kwlist[] = { "frame_id", "ids", "positions", "quaternions", nullptr };
@@ -491,6 +517,9 @@ extern "C"
         { "is_open", NativeIsOpen, METH_NOARGS, "Return True if the host is running." },
         { "pid", NativePid, METH_NOARGS, "Return the current process id." },
         { "window_handle", NativeWindowHandle, METH_NOARGS, "Return the default Atom window handle as an integer." },
+        { "request_frame_capture", NativeRequestFrameCapture, METH_VARARGS, "Request new owned-swapchain PPM/DDS under host log_path; return JSON receipt." },
+        { "frame_capture_status", NativeFrameCaptureStatus, METH_NOARGS, "Return asynchronous Atom readback receipt JSON; this is not compositor-present proof." },
+        { "remote_console", NativeRemoteConsole, METH_VARARGS, "Inspect actual host RemoteConsole; optional True disables its host-local CVar. Returns JSON." },
         { "tick_count", NativeTickCount, METH_NOARGS, "Return the number of successful tick() calls in this session." },
         { "level_requested", NativeLevelRequested, METH_NOARGS, "Return True if LoadLevel isaaclabempty was issued." },
         { "scene_ready", NativeSceneReady, METH_NOARGS, "Return True after OnRootSpawnableReady for the latest generation." },

@@ -7,6 +7,7 @@
  */
 #pragma once
 
+#include <Atom/Feature/Utils/FrameCaptureBus.h>
 #include <AzCore/Component/EntityId.h>
 #include <AzCore/std/containers/unordered_map.h>
 #include <AzCore/std/containers/vector.h>
@@ -22,6 +23,7 @@ namespace IsaacLabBridge::Host
     //! Does not activate IsaacLabBridgeSystemComponent (no TCP listener, no pose shm).
     class NativeHost
         : public AzFramework::RootSpawnableNotificationBus::Handler
+        , public AZ::Render::FrameCaptureNotificationBus::Handler
     {
     public:
         struct CreateParams
@@ -71,6 +73,16 @@ namespace IsaacLabBridge::Host
         //! Native-only cached model descriptor. No legacy transport or provider component is activated.
         bool LoadMappedScene(const AZStd::string& descriptor, AZStd::string& error);
         bool GetMappedScene(AZStd::string& result, AZStd::string& error) const;
+
+        //! Read back only this host's swapchain into a new basename under explicit logPath.
+        //! Completion is delivered by Atom on SystemTick; native ticks do not step the Lab solver.
+        bool RequestFrameCapture(const AZStd::string& fileName, AZStd::string& result, AZStd::string& error);
+        bool GetFrameCaptureStatus(AZStd::string& result, AZStd::string& error) const;
+        void OnFrameCaptureFinished(AZ::Render::FrameCaptureResult result, const AZStd::string& info) override;
+
+        //! Inspect the actual CrySystem RemoteConsole; optionally disable this host-local CVar.
+        //! Never accepts arbitrary commands, enables a listener, or changes system networking.
+        bool RemoteConsole(bool disable, AZStd::string& result, AZStd::string& error);
 
         bool UpdateTransforms(
             std::int64_t frameId,
@@ -148,5 +160,17 @@ namespace IsaacLabBridge::Host
         AZStd::vector<float> m_pendingPositions;
         AZStd::vector<float> m_pendingQuaternions;
         TickReceipt m_lastTickReceipt{};
+        AZStd::string m_captureDirectory;
+        AZStd::string m_capturePath;
+        AZStd::string m_captureState{ "idle" };
+        AZStd::string m_captureInfo;
+        AZ::Render::FrameCaptureId m_captureId = AZ::Render::InvalidFrameCaptureId;
+        std::uint64_t m_captureSerial = 0;
+        std::uint32_t m_captureGeneration = 0;
+        std::int64_t m_captureSourceFrame = -1;
+        unsigned m_captureRequestTick = 0;
+        unsigned m_captureCompletionTick = 0;
+        std::int64_t m_captureRequestQpc = 0;
+        std::int64_t m_captureCompletionQpc = 0;
     };
 }
