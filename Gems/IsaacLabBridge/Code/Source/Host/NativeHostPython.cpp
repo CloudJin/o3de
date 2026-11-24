@@ -316,6 +316,37 @@ extern "C"
         return PyLong_FromLongLong(static_cast<long long>(IsaacLabBridge::Host::NativeHost::Instance().SceneGeneration()));
     }
 
+    static PyObject* NativeLoadMappedScene(PyObject*, PyObject* args, PyObject* kwargs)
+    {
+        static const char* kwlist[] = { "descriptor", nullptr };
+        const char* descriptor = nullptr;
+        if (!PyArg_ParseTupleAndKeywords(args, kwargs, "s:load_mapped_scene", const_cast<char**>(kwlist), &descriptor))
+        {
+            return nullptr;
+        }
+        AZStd::string error;
+        if (!IsaacLabBridge::Host::NativeHost::Instance().LoadMappedScene(descriptor, error))
+        {
+            if (error.find("descriptor") != AZStd::string::npos)
+            {
+                return RaiseValue(error);
+            }
+            return RaiseRuntime(error);
+        }
+        return PyLong_FromUnsignedLong(IsaacLabBridge::Host::NativeHost::Instance().SceneGeneration());
+    }
+
+    static PyObject* NativeGetMappedScene(PyObject*, PyObject*)
+    {
+        AZStd::string result;
+        AZStd::string error;
+        if (!IsaacLabBridge::Host::NativeHost::Instance().GetMappedScene(result, error))
+        {
+            return RaiseRuntime(error);
+        }
+        return PyUnicode_FromStringAndSize(result.data(), static_cast<Py_ssize_t>(result.size()));
+    }
+
     static PyObject* NativeUpdateTransforms(PyObject*, PyObject* args, PyObject* kwargs)
     {
         static const char* kwlist[] = { "frame_id", "ids", "positions", "quaternions", nullptr };
@@ -442,6 +473,10 @@ extern "C"
     }
 
     static PyMethodDef g_methods[] = {
+        { "load_mapped_scene", reinterpret_cast<PyCFunction>(NativeLoadMappedScene), METH_VARARGS | METH_KEYWORDS,
+          "Load a native-only provider-path/cached-model descriptor; return the bound generation." },
+        { "get_mapped_scene", NativeGetMappedScene, METH_NOARGS,
+          "Return JSON of actual mapped owner/visual entity IDs and model readiness." },
         { "create", reinterpret_cast<PyCFunction>(NativeCreate), METH_VARARGS | METH_KEYWORDS,
           "Create the in-process O3DE host, open a window, and request IsaacLabEmpty." },
         { "tick", NativeTick, METH_NOARGS, "Pump the Windows message loop, apply any pending transforms, and tick the engine once." },

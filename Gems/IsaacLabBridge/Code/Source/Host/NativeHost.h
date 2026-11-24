@@ -64,7 +64,13 @@ namespace IsaacLabBridge::Host
 
         //! Wait for the latest root-spawnable generation to become ready, then create probe entities
         //! for the supplied stable int64 ids. May be called once per open context.
-        bool LoadScene(const std::int64_t* ids, size_t count, AZStd::string& error);
+        bool LoadScene(
+            const std::int64_t* ids, size_t count, AZStd::string& error,
+            const AZStd::vector<AZStd::string>* names = nullptr);
+
+        //! Native-only cached model descriptor. No legacy transport or provider component is activated.
+        bool LoadMappedScene(const AZStd::string& descriptor, AZStd::string& error);
+        bool GetMappedScene(AZStd::string& result, AZStd::string& error) const;
 
         bool UpdateTransforms(
             std::int64_t frameId,
@@ -122,6 +128,18 @@ namespace IsaacLabBridge::Host
         std::uint32_t m_boundGeneration = 0;
 
         AZStd::unordered_map<std::int64_t, AZ::EntityId> m_entities;
+        struct MappedVisual
+        {
+            AZ::EntityId entityId;
+            AZStd::string product;
+        };
+        struct MappedObject
+        {
+            std::int64_t id;
+            AZStd::string path;
+            AZStd::vector<MappedVisual> visuals;
+        };
+        AZStd::vector<MappedObject> m_mappedObjects;
 
         bool m_pendingOccupied = false;
         std::int64_t m_pendingFrameId = -1;

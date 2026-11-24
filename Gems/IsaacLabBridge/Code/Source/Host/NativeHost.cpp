@@ -8,6 +8,22 @@
 
 #include <Host/NativeHost.h>
 
+#include <Atom/RPI.Public/Model/Model.h>
+#include <Atom/RPI.Public/Scene.h>
+#include <Atom/Feature/Mesh/MeshFeatureProcessorInterface.h>
+#include <Atom/RPI.Reflect/Model/ModelAsset.h>
+#include <AtomLyIntegration/CommonFeatures/Mesh/MeshComponentBus.h>
+#include <AtomLyIntegration/CommonFeatures/Mesh/MeshComponentConstants.h>
+#include <AzCore/Asset/AssetManagerBus.h>
+#include <AzCore/Component/ComponentApplicationBus.h>
+#include <AzCore/Component/NonUniformScaleBus.h>
+#include <AzCore/JSON/document.h>
+#include <AzCore/JSON/stringbuffer.h>
+#include <AzCore/JSON/writer.h>
+#include <AzCore/std/containers/unordered_set.h>
+#include <AzFramework/Components/NonUniformScaleComponent.h>
+
+
 #include <AzCore/Component/TickBus.h>
 #include <AzCore/Component/Entity.h>
 #include <AzCore/Component/TransformBus.h>
@@ -356,6 +372,19 @@ namespace IsaacLabBridge::Host
 
     void NativeHost::DestroyProbeEntities()
     {
+        // Visuals borrow their owner transforms; release all children before their owners.
+        if (s_app)
+        {
+            for (const auto& object : m_mappedObjects)
+            {
+                for (const auto& visual : object.visuals)
+                {
+                    AzFramework::GameEntityContextRequestBus::Broadcast(
+                        &AzFramework::GameEntityContextRequestBus::Events::DestroyGameEntity, visual.entityId);
+                }
+            }
+        }
+        m_mappedObjects.clear();
         if (s_app && !m_entities.empty())
         {
             for (const auto& entry : m_entities)
@@ -386,7 +415,9 @@ namespace IsaacLabBridge::Host
         return false;
     }
 
-    bool NativeHost::LoadScene(const std::int64_t* ids, size_t count, AZStd::string& error)
+    bool NativeHost::LoadScene(
+        const std::int64_t* ids, size_t count, AZStd::string& error,
+        const AZStd::vector<AZStd::string>* names)
     {
         if (!m_open || !s_app)
         {
@@ -398,7 +429,7 @@ namespace IsaacLabBridge::Host
             error = "A scene is already loaded in this context; load_scene may be called only once.";
             return false;
         }
-        if (count == 0 || ids == nullptr)
+        if (count == 0 || ids == nullptr || (names && names->size() != count))
         {
             error = "load_scene requires a non-empty ids array.";
             return false;
@@ -427,7 +458,7 @@ namespace IsaacLabBridge::Host
 
         for (size_t i = 0; i < count; ++i)
         {
-            const AZStd::string name = AZStd::string::format("n02_probe_%lld", static_cast<long long>(ids[i]));
+            const AZStd::string name = names ? (*names)[i] : AZStd::string::format("n02_probe_%lld", static_cast<long long>(ids[i]));
             AZ::Entity* entity = nullptr;
             AzFramework::GameEntityContextRequestBus::BroadcastResult(
                 entity, &AzFramework::GameEntityContextRequestBus::Events::CreateGameEntity, name.c_str());
@@ -445,18 +476,18 @@ namespace IsaacLabBridge::Host
                     &AzFramework::GameEntityContextRequestBus::Events::DestroyGameEntity, entity->GetId());
                 return false;
             }
-            // CreateGameEntity already adds the entity to the game context. Init/Activate
-            // only if the context has not already taken the entity past those states.
-            if (entity->GetState() == AZ::Entity::State::Constructed)
+            m_entities.emplace(ids[i], entity->GetId());
+            // Direct Activate() leaves CreateGameEntity's effective-active bit false.
+            // Parenting a visual to that owner would deactivate its mesh controller.
+            AzFramework::GameEntityContextRequestBus::Broadcast(
+                &AzFramework::GameEntityContextRequestBus::Events::ActivateGameEntity, entity->GetId());
+            if (entity->GetState() != AZ::Entity::State::Active || !entity->IsEffectivelyActive())
             {
-                entity->Init();
-            }
-            if (entity->GetState() == AZ::Entity::State::Init)
-            {
-                entity->Activate();
+                error = "Mapped owner did not become effectively active through its game context.";
+                DestroyProbeEntities();
+                return false;
             }
             AZ::TransformBus::Event(entity->GetId(), &AZ::TransformBus::Events::SetWorldTM, AZ::Transform::CreateIdentity());
-            m_entities.emplace(ids[i], entity->GetId());
         }
         if (!m_sceneReady.load() || !m_hasAssigned.load() || m_assignedGeneration.load() != generation)
         {
@@ -466,6 +497,341 @@ namespace IsaacLabBridge::Host
         }
         m_sceneLoaded = true;
         m_boundGeneration = m_assignedGeneration.load();
+        return true;
+    }
+
+    namespace
+    {
+        struct NativeVisualSpec
+        {
+            AZStd::string product;
+            float position[3]{ 0, 0, 0 };
+            float quaternion[4]{ 0, 0, 0, 1 };
+            float scale[3]{ 1, 1, 1 };
+            AZ::Data::AssetId assetId;
+        };
+        struct NativeObjectSpec
+        {
+            std::int64_t id;
+            AZStd::string path;
+            AZStd::vector<NativeVisualSpec> visuals;
+        };
+
+        bool OnlyMembers(const rapidjson::Value& value, const AZStd::unordered_set<AZStd::string>& allowed)
+        {
+            if (!value.IsObject())
+            {
+                return false;
+            }
+            AZStd::unordered_set<AZStd::string> seen;
+            for (const auto& member : value.GetObject())
+            {
+                const AZStd::string name(member.name.GetString(), member.name.GetStringLength());
+                if (allowed.find(name) == allowed.end() || !seen.insert(name).second)
+                {
+                    return false;
+                }
+            }
+            return true;
+        }
+
+        template<size_t Count>
+        bool ReadLocalVector(const rapidjson::Value& object, const char* key, float (&values)[Count])
+        {
+            if (!object.HasMember(key))
+            {
+                return true;
+            }
+            const auto& array = object[key];
+            if (!array.IsArray() || array.Size() != Count)
+            {
+                return false;
+            }
+            for (size_t i = 0; i < Count; ++i)
+            {
+                if (!array[static_cast<rapidjson::SizeType>(i)].IsNumber())
+                {
+                    return false;
+                }
+                values[i] = array[static_cast<rapidjson::SizeType>(i)].GetFloat();
+                if (!std::isfinite(values[i]))
+                {
+                    return false;
+                }
+            }
+            return true;
+        }
+
+        bool SafeProduct(const AZStd::string& path)
+        {
+            if (path.size() < 8 || path.compare(path.size() - 8, 8, ".azmodel") != 0)
+            {
+                return false;
+            }
+            size_t begin = 0;
+            for (size_t i = 0; i <= path.size(); ++i)
+            {
+                if (i < path.size() && (path[i] == '\\' || path[i] == ':' || static_cast<unsigned char>(path[i]) < 32))
+                {
+                    return false;
+                }
+                if (i == path.size() || path[i] == '/')
+                {
+                    const auto part = path.substr(begin, i - begin);
+                    if (part.empty() || part == "." || part == "..")
+                    {
+                        return false;
+                    }
+                    begin = i + 1;
+                }
+            }
+            return true;
+        }
+
+        bool ParseNativeScene(const AZStd::string& descriptor, AZStd::vector<NativeObjectSpec>& objects)
+        {
+            if (descriptor.size() > 4 * 1024 * 1024)
+            {
+                return false;
+            }
+            rapidjson::Document doc;
+            doc.Parse(descriptor.c_str(), descriptor.size());
+            if (doc.HasParseError() || !OnlyMembers(doc, { "objects" }) || !doc.HasMember("objects") ||
+                !doc["objects"].IsArray() || doc["objects"].Empty() || doc["objects"].Size() > 4096)
+            {
+                return false;
+            }
+            AZStd::unordered_set<std::int64_t> ids;
+            AZStd::unordered_set<AZStd::string> paths;
+            for (const auto& value : doc["objects"].GetArray())
+            {
+                if (!OnlyMembers(value, { "id", "path", "visuals" }) || value.MemberCount() != 3 ||
+                    !value.HasMember("id") || !value["id"].IsInt64() || !value.HasMember("path") || !value["path"].IsString() ||
+                    !value.HasMember("visuals") || !value["visuals"].IsArray() || value["visuals"].Empty() || value["visuals"].Size() > 32)
+                {
+                    return false;
+                }
+                NativeObjectSpec object;
+                object.id = value["id"].GetInt64();
+                object.path.assign(value["path"].GetString(), value["path"].GetStringLength());
+                if (object.path.empty() || object.path[0] != '/' || object.path.size() > 1024 ||
+                    !ids.insert(object.id).second || !paths.insert(object.path).second)
+                {
+                    return false;
+                }
+                for (const unsigned char c : object.path)
+                {
+                    if (c < 32)
+                    {
+                        return false;
+                    }
+                }
+                for (const auto& visualValue : value["visuals"].GetArray())
+                {
+                    if (!OnlyMembers(visualValue, { "product", "position", "quaternion", "scale" }) ||
+                        !visualValue.HasMember("product") || !visualValue["product"].IsString())
+                    {
+                        return false;
+                    }
+                    NativeVisualSpec visual;
+                    visual.product.assign(visualValue["product"].GetString(), visualValue["product"].GetStringLength());
+                    if (!SafeProduct(visual.product) || !ReadLocalVector(visualValue, "position", visual.position) ||
+                        !ReadLocalVector(visualValue, "quaternion", visual.quaternion) || !ReadLocalVector(visualValue, "scale", visual.scale))
+                    {
+                        return false;
+                    }
+                    const float norm = visual.quaternion[0] * visual.quaternion[0] + visual.quaternion[1] * visual.quaternion[1] +
+                        visual.quaternion[2] * visual.quaternion[2] + visual.quaternion[3] * visual.quaternion[3];
+                    if (!std::isfinite(norm) || std::fabs(norm - 1.0f) > NativeHost::QuatNormTolerance ||
+                        visual.scale[0] <= 0 || visual.scale[1] <= 0 || visual.scale[2] <= 0)
+                    {
+                        return false;
+                    }
+                    object.visuals.push_back(AZStd::move(visual));
+                }
+                objects.push_back(AZStd::move(object));
+            }
+            return true;
+        }
+    }
+
+    bool NativeHost::LoadMappedScene(const AZStd::string& descriptor, AZStd::string& error)
+    {
+        AZStd::vector<NativeObjectSpec> objects;
+        if (!ParseNativeScene(descriptor, objects))
+        {
+            error = "Invalid native scene descriptor: require unique int64 ids/provider paths, safe model products and finite unit transforms; no transport fields.";
+            return false;
+        }
+        if (!m_open || !s_app)
+        {
+            error = "NativeHost is not open.";
+            return false;
+        }
+        if (m_sceneLoaded)
+        {
+            error = "A scene is already loaded in this context.";
+            return false;
+        }
+        if (!WaitForFinalGenerationReady(error))
+        {
+            return false;
+        }
+        // Resolve the entire batch before creating any owner or visual: missing models are hard errors.
+        AZStd::vector<std::int64_t> ids;
+        AZStd::vector<AZStd::string> names;
+        for (auto& object : objects)
+        {
+            ids.push_back(object.id);
+            names.push_back(object.path);
+            for (auto& visual : object.visuals)
+            {
+                AZ::Data::AssetCatalogRequestBus::BroadcastResult(
+                    visual.assetId, &AZ::Data::AssetCatalogRequestBus::Events::GetAssetIdByPath,
+                    visual.product.c_str(), AZ::RPI::ModelAsset::RTTI_Type(), false);
+                if (!visual.assetId.IsValid())
+                {
+                    error = "Native scene model product was not found in the catalog: " + visual.product;
+                    return false;
+                }
+            }
+        }
+        if (!LoadScene(ids.data(), ids.size(), error, &names))
+        {
+            return false;
+        }
+        for (const auto& spec : objects)
+        {
+            m_mappedObjects.push_back(MappedObject{ spec.id, spec.path, {} });
+            auto& object = m_mappedObjects.back();
+            for (const auto& visual : spec.visuals)
+            {
+                AZ::Entity* entity = nullptr;
+                const auto name = AZStd::string::format("%s/visual_%zu", spec.path.c_str(), object.visuals.size());
+                AzFramework::GameEntityContextRequestBus::BroadcastResult(
+                    entity, &AzFramework::GameEntityContextRequestBus::Events::CreateGameEntity, name.c_str());
+                if (entity == nullptr)
+                {
+                    error = "CreateGameEntity failed for mapped visual.";
+                    DestroyProbeEntities();
+                    return false;
+                }
+                object.visuals.push_back(MappedVisual{ entity->GetId(), visual.product });
+                if (entity->CreateComponent<AzFramework::TransformComponent>() == nullptr ||
+                    entity->CreateComponent<AzFramework::NonUniformScaleComponent>() == nullptr ||
+                    entity->CreateComponent(AZ::Render::MeshComponentTypeId) == nullptr)
+                {
+                    error = "Could not add native visual transform/scale/mesh components.";
+                    DestroyProbeEntities();
+                    return false;
+                }
+                AzFramework::GameEntityContextRequestBus::Broadcast(
+                    &AzFramework::GameEntityContextRequestBus::Events::ActivateGameEntity, entity->GetId());
+                if (entity->GetState() != AZ::Entity::State::Active)
+                {
+                    error = "Mapped visual did not activate in the game entity context.";
+                    DestroyProbeEntities();
+                    return false;
+                }
+                AZ::TransformBus::Event(entity->GetId(), &AZ::TransformBus::Events::SetParent, m_entities.at(spec.id));
+                if (entity->GetState() != AZ::Entity::State::Active || !entity->IsEffectivelyActive() ||
+                    AZ::Render::MeshComponentRequestBus::FindFirstHandler(entity->GetId()) == nullptr)
+                {
+                    error = "Mapped visual lost its effective-active mesh controller after parenting.";
+                    DestroyProbeEntities();
+                    return false;
+                }
+                const AZ::Quaternion rotation(visual.quaternion[0], visual.quaternion[1], visual.quaternion[2], visual.quaternion[3]);
+                const AZ::Vector3 position(visual.position[0], visual.position[1], visual.position[2]);
+                AZ::TransformBus::Event(entity->GetId(), &AZ::TransformBus::Events::SetLocalTM,
+                    AZ::Transform::CreateFromQuaternionAndTranslation(rotation, position));
+                AZ::NonUniformScaleRequestBus::Event(entity->GetId(), &AZ::NonUniformScaleRequests::SetScale,
+                    AZ::Vector3(visual.scale[0], visual.scale[1], visual.scale[2]));
+                AZ::Render::MeshComponentRequestBus::Event(
+                    entity->GetId(), &AZ::Render::MeshComponentRequestBus::Events::SetModelAssetId, visual.assetId);
+            }
+        }
+        if (!EnsureBoundGenerationReady(error))
+        {
+            DestroyProbeEntities();
+            return false;
+        }
+        return true;
+    }
+
+    bool NativeHost::GetMappedScene(AZStd::string& result, AZStd::string& error) const
+    {
+        if (!m_open || !s_app)
+        {
+            error = "NativeHost is not open.";
+            return false;
+        }
+        if (!m_sceneLoaded || m_mappedObjects.empty() || !EnsureBoundGenerationReady(error))
+        {
+            if (error.empty())
+            {
+                error = "No native mapped scene is loaded.";
+            }
+            return false;
+        }
+        rapidjson::StringBuffer buffer;
+        rapidjson::Writer<rapidjson::StringBuffer> writer(buffer);
+        writer.StartObject();
+        writer.Key("generation"); writer.Uint(m_boundGeneration);
+        writer.Key("objects"); writer.StartArray();
+        for (const auto& object : m_mappedObjects)
+        {
+            const auto ownerId = m_entities.at(object.id);
+            AZ::Entity* owner = nullptr;
+            AZ::ComponentApplicationBus::BroadcastResult(owner, &AZ::ComponentApplicationRequests::FindEntity, ownerId);
+            if (owner == nullptr)
+            {
+                error = "Mapped owner entity no longer exists.";
+                return false;
+            }
+            writer.StartObject();
+            writer.Key("id"); writer.Int64(object.id);
+            writer.Key("path"); writer.String(object.path.c_str());
+            writer.Key("entity_id"); writer.Uint64(static_cast<AZ::u64>(ownerId));
+            writer.Key("name"); writer.String(owner->GetName().c_str());
+            writer.Key("effective_active"); writer.Bool(owner->IsEffectivelyActive());
+            writer.Key("visuals"); writer.StartArray();
+            for (const auto& visual : object.visuals)
+            {
+                AZ::Data::Asset<const AZ::RPI::ModelAsset> modelAsset;
+                AZ::Data::Instance<AZ::RPI::Model> model;
+                AZ::Render::MeshComponentRequestBus::EventResult(
+                    modelAsset, visual.entityId, &AZ::Render::MeshComponentRequestBus::Events::GetModelAsset);
+                AZ::Render::MeshComponentRequestBus::EventResult(
+                    model, visual.entityId, &AZ::Render::MeshComponentRequestBus::Events::GetModel);
+                const auto assetId = modelAsset.GetId().ToString<AZStd::string>();
+                writer.StartObject();
+                writer.Key("entity_id"); writer.Uint64(static_cast<AZ::u64>(visual.entityId));
+                writer.Key("product"); writer.String(visual.product.c_str());
+                AZ::Entity* visualEntity = nullptr;
+                AZ::ComponentApplicationBus::BroadcastResult(
+                    visualEntity, &AZ::ComponentApplicationRequests::FindEntity, visual.entityId);
+                AZ::EntityId parentId;
+                AZ::TransformBus::EventResult(parentId, visual.entityId, &AZ::TransformBus::Events::GetParentId);
+                writer.Key("effective_active"); writer.Bool(visualEntity && visualEntity->IsEffectivelyActive());
+                writer.Key("parent_id"); writer.Uint64(static_cast<AZ::u64>(parentId));
+                writer.Key("asset_id"); writer.String(assetId.c_str());
+                writer.Key("model_ready"); writer.Bool(model && modelAsset.IsReady());
+                writer.Key("asset_ready"); writer.Bool(modelAsset.IsReady());
+                writer.Key("asset_status"); writer.Int(static_cast<int>(modelAsset.GetStatus()));
+                writer.Key("model_instance"); writer.Bool(static_cast<bool>(model));
+                writer.Key("mesh_handler"); writer.Bool(AZ::Render::MeshComponentRequestBus::FindFirstHandler(visual.entityId) != nullptr);
+                writer.Key("render_scene"); writer.Bool(AZ::RPI::Scene::GetSceneForEntityId(visual.entityId) != nullptr);
+                writer.Key("mesh_feature_processor"); writer.Bool(
+                    AZ::RPI::Scene::GetFeatureProcessorForEntity<AZ::Render::MeshFeatureProcessorInterface>(visual.entityId) != nullptr);
+                writer.EndObject();
+            }
+            writer.EndArray();
+            writer.EndObject();
+        }
+        writer.EndArray();
+        writer.EndObject();
+        result.assign(buffer.GetString(), buffer.GetSize());
         return true;
     }
 
