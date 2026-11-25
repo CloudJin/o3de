@@ -371,6 +371,13 @@ extern "C"
         return PyUnicode_FromStringAndSize(result.data(), static_cast<Py_ssize_t>(result.size()));
     }
 
+    static PyObject* NativeRuntimeMetadata(PyObject*, PyObject*)
+    {
+        AZStd::string result, error;
+        if (!IsaacLabBridge::Host::NativeHost::Instance().RuntimeMetadata(result, error)) { return RaiseRuntime(error); }
+        return PyUnicode_FromStringAndSize(result.c_str(), static_cast<Py_ssize_t>(result.size()));
+    }
+
     static PyObject* NativeRemoteConsole(PyObject*, PyObject* args)
     {
         int disable = 0;
@@ -526,6 +533,7 @@ extern "C"
         { "window_handle", NativeWindowHandle, METH_NOARGS, "Return the default Atom window handle as an integer." },
         { "request_frame_capture", NativeRequestFrameCapture, METH_VARARGS, "Request new owned-swapchain PPM/DDS under host log_path; return JSON receipt." },
         { "frame_capture_status", NativeFrameCaptureStatus, METH_NOARGS, "Return asynchronous Atom readback receipt JSON; this is not compositor-present proof." },
+        { "runtime_metadata", NativeRuntimeMetadata, METH_NOARGS, "Read current viewport camera, VSync and RHI; never changes settings or enables GPU queries. Returns JSON." },
         { "remote_console", NativeRemoteConsole, METH_VARARGS, "Inspect actual host RemoteConsole; optional True disables its host-local CVar. Returns JSON." },
         { "tick_count", NativeTickCount, METH_NOARGS, "Return the number of successful tick() calls in this session." },
         { "level_requested", NativeLevelRequested, METH_NOARGS, "Return True if LoadLevel isaaclabempty was issued." },

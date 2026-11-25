@@ -92,6 +92,8 @@ namespace IsaacLabBridge::Host
         //! Inspect the actual CrySystem RemoteConsole; optionally disable this host-local CVar.
         //! Never accepts arbitrary commands, enables a listener, or changes system networking.
         bool RemoteConsole(bool disable, AZStd::string& result, AZStd::string& error);
+        //! Read actual viewport camera/swapchain state without modifying render settings or enabling queries.
+        bool RuntimeMetadata(AZStd::string& result, AZStd::string& error) const;
 
         bool UpdateTransforms(
             std::int64_t frameId,

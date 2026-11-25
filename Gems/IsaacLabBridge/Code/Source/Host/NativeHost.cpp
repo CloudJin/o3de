@@ -48,6 +48,11 @@
 #include <AzFramework/Entity/GameEntityContextBus.h>
 #include <AzGameFramework/Application/GameApplication.h>
 #include <Atom/RPI.Public/ViewportContext.h>
+#include <Atom/RPI.Public/WindowContext.h>
+#include <Atom/RPI.Public/RenderPipeline.h>
+#include <Atom/RPI.Public/Pass/ParentPass.h>
+#include <Atom/RHI/Factory.h>
+#include <Atom/RHI/SwapChain.h>
 #include <Atom/RPI.Public/ViewportContextBus.h>
 #include <Atom/Bootstrap/DefaultWindowBus.h>
 
@@ -1209,6 +1214,57 @@ namespace IsaacLabBridge::Host
         w.Key("completion_tick"); w.Uint(m_captureCompletionTick);
         w.Key("request_qpc"); w.Int64(m_captureRequestQpc);
         w.Key("completion_qpc"); w.Int64(m_captureCompletionQpc);
+        w.EndObject();
+        result.assign(buffer.GetString(), buffer.GetSize());
+        return true;
+    }
+
+    bool NativeHost::RuntimeMetadata(AZStd::string& result, AZStd::string& error) const
+    {
+        if (!m_open)
+        {
+            error = "native host is not open";
+            return false;
+        }
+        auto* contexts = AZ::RPI::ViewportContextRequests::Get();
+        auto viewport = contexts ? contexts->GetDefaultViewportContext() : nullptr;
+        if (!viewport)
+        {
+            error = "default native viewport is unavailable";
+            return false;
+        }
+        rapidjson::StringBuffer buffer;
+        rapidjson::Writer<rapidjson::StringBuffer> w(buffer);
+        w.StartObject();
+        w.Key("pid"); w.Uint(GetCurrentProcessId());
+        w.Key("tick"); w.Uint(m_tickCount);
+        w.Key("viewport_id"); w.Uint(viewport->GetId());
+        const auto size = viewport->GetViewportSize();
+        w.Key("width"); w.Uint(size.m_width);
+        w.Key("height"); w.Uint(size.m_height);
+        w.Key("rhi");
+        if (AZ::RHI::Factory::IsReady()) { w.String(AZ::RHI::Factory::Get().GetName().GetCStr()); }
+        else { w.Null(); }
+        const auto writeMatrix = [&w](const char* key, const AZ::Matrix4x4& matrix)
+        {
+            w.Key(key); w.StartArray();
+            for (int row = 0; row < 4; ++row)
+            {
+                for (int column = 0; column < 4; ++column) { w.Double(matrix.GetElement(row, column)); }
+            }
+            w.EndArray();
+        };
+        writeMatrix("view_row_major", viewport->GetCameraViewMatrix());
+        writeMatrix("projection_row_major", viewport->GetCameraProjectionMatrix());
+        auto window = viewport->GetWindowContext();
+        auto swapchain = window ? window->GetSwapChain() : nullptr;
+        w.Key("vsync_interval");
+        if (swapchain) { w.Uint(swapchain->GetDescriptor().m_verticalSyncInterval); }
+        else { w.Null(); }
+        auto pipeline = viewport->GetCurrentPipeline();
+        w.Key("root_pass_timestamp_query_enabled");
+        if (pipeline && pipeline->GetRootPass()) { w.Bool(pipeline->GetRootPass()->IsTimestampQueryEnabled()); }
+        else { w.Null(); }
         w.EndObject();
         result.assign(buffer.GetString(), buffer.GetSize());
         return true;
