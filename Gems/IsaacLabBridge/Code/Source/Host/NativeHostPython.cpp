@@ -178,19 +178,26 @@ namespace
 
     PyObject* ReceiptToDict(const IsaacLabBridge::Host::NativeHost::SubmitReceipt& receipt)
     {
-        return Py_BuildValue("{s:L,s:I,s:I}", "frame_id", receipt.frameId, "accepted_count", receipt.acceptedCount, "copied_bytes", receipt.copiedBytes);
+        return Py_BuildValue("{s:L,s:I,s:I,s:I,s:I,s:K,s:K}",
+            "frame_id", receipt.frameId, "accepted_count", receipt.acceptedCount, "copied_bytes", receipt.copiedBytes,
+            "copy_operations", receipt.copyOperations, "capacity_growths", receipt.capacityGrowths,
+            "validation_ns", static_cast<unsigned long long>(receipt.validationNs),
+            "copy_normalize_ns", static_cast<unsigned long long>(receipt.copyNormalizeNs));
     }
 
     PyObject* TickReceiptToDict(const IsaacLabBridge::Host::NativeHost::TickReceipt& receipt)
     {
         return Py_BuildValue(
-            "{s:L,s:I,s:O}",
+            "{s:L,s:I,s:O,s:K,s:K,s:K}",
             "last_applied_frame_id",
             receipt.lastAppliedFrameId,
             "applied_count",
             receipt.appliedCount,
             "close_requested",
-            receipt.closeRequested ? Py_True : Py_False);
+            receipt.closeRequested ? Py_True : Py_False,
+            "message_pump_ns", static_cast<unsigned long long>(receipt.messagePumpNs),
+            "entity_update_ns", static_cast<unsigned long long>(receipt.entityUpdateNs),
+            "engine_tick_ns", static_cast<unsigned long long>(receipt.engineTickNs));
     }
 }
 

@@ -7,6 +7,7 @@
  */
 
 #include <Host/NativeHost.h>
+#include <chrono>
 
 #include <Atom/RPI.Public/Model/Model.h>
 #include <Atom/RPI.Public/Scene.h>
@@ -847,6 +848,7 @@ namespace IsaacLabBridge::Host
         SubmitReceipt& receipt,
         AZStd::string& error)
     {
+        const auto validationStart = std::chrono::steady_clock::now();
         receipt = {};
         if (!m_open || !s_app)
         {
@@ -918,6 +920,12 @@ namespace IsaacLabBridge::Host
             }
         }
 
+        const auto copyStart = std::chrono::steady_clock::now();
+        receipt.validationNs = static_cast<std::uint64_t>(
+            std::chrono::duration_cast<std::chrono::nanoseconds>(copyStart - validationStart).count());
+        const auto oldIdsCapacity = m_pendingIds.capacity();
+        const auto oldPositionsCapacity = m_pendingPositions.capacity();
+        const auto oldQuaternionsCapacity = m_pendingQuaternions.capacity();
         // Full validation passed; copy into native-owned pending storage before return.
         m_pendingIds.assign(ids, ids + count);
         m_pendingPositions.assign(positions, positions + count * 3);
@@ -937,7 +945,14 @@ namespace IsaacLabBridge::Host
         m_lastAcceptedFrameId = frameId;
         receipt.frameId = frameId;
         receipt.acceptedCount = static_cast<unsigned>(count);
-        receipt.copiedBytes = static_cast<unsigned>(count * 36u);
+        receipt.copiedBytes = static_cast<unsigned>(
+            count * sizeof(*ids) + count * 3 * sizeof(*positions) + count * 4 * sizeof(*quaternions));
+        receipt.copyOperations = count == 0 ? 0 : 3;
+        receipt.capacityGrowths = static_cast<unsigned>(m_pendingIds.capacity() > oldIdsCapacity)
+            + static_cast<unsigned>(m_pendingPositions.capacity() > oldPositionsCapacity)
+            + static_cast<unsigned>(m_pendingQuaternions.capacity() > oldQuaternionsCapacity);
+        receipt.copyNormalizeNs = static_cast<std::uint64_t>(
+            std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now() - copyStart).count());
         return true;
     }
 
@@ -1042,7 +1057,10 @@ namespace IsaacLabBridge::Host
             return false;
         }
 
+        const auto pumpStart = std::chrono::steady_clock::now();
         s_app->PumpSystemEventLoopUntilEmpty();
+        m_lastTickReceipt.messagePumpNs = static_cast<std::uint64_t>(
+            std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now() - pumpStart).count());
         if (s_app->WasExitMainLoopRequested())
         {
             error = "GameApplication requested main-loop exit while pumping messages.";
@@ -1053,6 +1071,7 @@ namespace IsaacLabBridge::Host
         const bool hadPending = m_pendingOccupied;
         const std::int64_t pendingFrame = m_pendingFrameId;
         const unsigned pendingCount = static_cast<unsigned>(m_pendingIds.size());
+        const auto entityStart = std::chrono::steady_clock::now();
         if (hadPending)
         {
             if (!ApplyPendingTransforms(error))
@@ -1061,6 +1080,9 @@ namespace IsaacLabBridge::Host
             }
         }
 
+        const auto engineStart = std::chrono::steady_clock::now();
+        m_lastTickReceipt.entityUpdateNs = hadPending ? static_cast<std::uint64_t>(
+            std::chrono::duration_cast<std::chrono::nanoseconds>(engineStart - entityStart).count()) : 0;
         s_app->TickSystem();
         if (s_system)
         {
@@ -1071,6 +1093,8 @@ namespace IsaacLabBridge::Host
         {
             s_system->UpdatePostTickBus();
         }
+        m_lastTickReceipt.engineTickNs = static_cast<std::uint64_t>(
+            std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now() - engineStart).count());
         ++m_tickCount;
 
         if (hadPending)

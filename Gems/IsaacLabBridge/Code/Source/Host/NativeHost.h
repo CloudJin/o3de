@@ -40,6 +40,11 @@ namespace IsaacLabBridge::Host
             std::int64_t frameId = -1;
             unsigned acceptedCount = 0;
             unsigned copiedBytes = 0;
+            // Successful-batch observations; allocator totals remain unmeasured.
+            unsigned copyOperations = 0;
+            unsigned capacityGrowths = 0;
+            std::uint64_t validationNs = 0;
+            std::uint64_t copyNormalizeNs = 0;
         };
 
         struct TickReceipt
@@ -47,6 +52,10 @@ namespace IsaacLabBridge::Host
             std::int64_t lastAppliedFrameId = -1;
             unsigned appliedCount = 0;
             bool closeRequested = false;
+            // Disjoint CPU regions, not GPU execution/completion durations.
+            std::uint64_t messagePumpNs = 0;
+            std::uint64_t entityUpdateNs = 0;
+            std::uint64_t engineTickNs = 0;
         };
 
         static constexpr float QuatNormTolerance = 1.0e-4f;
