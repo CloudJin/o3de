@@ -225,6 +225,69 @@ namespace IsaacLabBridge::Host
         //! Test / diagnostics: host tick thread, last callback thread, capture ids, discard counters.
         bool GetHostThreadInfo(HostThreadInfo& info, AZStd::string& error) const;
 
+        struct OffscreenCameraPoseInfo
+        {
+            float inputPos[3]{};
+            float inputQuatXyzw[4]{};
+            float basisQuatXyzw[4]{};
+            float appliedQuatXyzw[4]{};
+            float appliedRotation3x3[9]{};
+            float atomCameraTransform3x4[12]{};
+            float viewToWorld[16]{};
+            float worldToView[16]{};
+        };
+
+        struct OffscreenCameraProjectionInfo
+        {
+            float fx = 0.f;
+            float fy = 0.f;
+            float cx = 0.f;
+            float cy = 0.f;
+            float nearZ = 0.f;
+            float farZ = 0.f;
+            std::int32_t width = 0;
+            std::int32_t height = 0;
+            bool reverseDepth = true;
+            bool squarePixels = false;
+            bool centeredPrincipal = false;
+            bool usedCustomFrustum = false;
+            float left = 0.f;
+            float right = 0.f;
+            float bottom = 0.f;
+            float top = 0.f;
+            float viewToClip[16]{};
+            float worldToClip[16]{};
+        };
+
+        //! R02 / PTC-29: write a world-convention camera pose (`quat_w_world`, +X forward /
+        //! +Z up / +Y left) onto the offscreen Atom View. Applies a fixed RotZ(-pi/2) so
+        //! Atom's identity (faces +Y, +Z up, +X right) looks along world +X when the
+        //! input quaternion is identity. The input is not treated as OpenGL / USD -Z forward.
+        bool SetOffscreenCameraPose(
+            std::int32_t viewId,
+            const float posXyz[3],
+            const float quatXyzw[4],
+            OffscreenCameraPoseInfo& info,
+            AZStd::string& error);
+
+        //! R02 / PTC-29: pinhole projection (fx, fy, cx, cy) on the offscreen View via
+        //! SetViewToClipMatrix (reverse-Z RH, matching CameraComponentController).
+        //! width/height must match the view created by CreateOffscreenView. Non-square
+        //! pixels (fx != fy) or a non-centered principal point use MakeFrustumMatrixRH.
+        bool SetOffscreenCameraProjection(
+            std::int32_t viewId,
+            float fx,
+            float fy,
+            float cx,
+            float cy,
+            float nearZ,
+            float farZ,
+            std::int32_t width,
+            std::int32_t height,
+            OffscreenCameraProjectionInfo& info,
+            AZStd::string& error);
+
+
         //! Test-only: deliver a synthetic/late callback through the same capture_id/frame_id
         //! validation path used by the Atom DeviceFence callback. Never touches Python/GIL.
         bool DebugInjectOffscreenReadback(

@@ -37,6 +37,10 @@
 #include <AzCore/Math/Quaternion.h>
 #include <AzCore/Math/Transform.h>
 #include <AzCore/Math/Vector3.h>
+#include <AzCore/Math/MathUtils.h>
+#include <AzCore/Math/Matrix3x3.h>
+#include <AzCore/Math/Matrix3x4.h>
+#include <AzCore/Math/MatrixUtils.h>
 #include <AzCore/Module/DynamicModuleHandle.h>
 #include <AzCore/Settings/SettingsRegistry.h>
 #include <AzCore/Settings/SettingsRegistryMergeUtils.h>
@@ -1808,6 +1812,19 @@ namespace IsaacLabBridge::Host
     //     (likely far-plane/sky of isaaclabempty; not all-zero; geometry is R02).
     //   A.19: window minimized (IsIconic=true) still Success at 320x240, not
     //     all-zero, mean delta vs foreground ~-0.021.
+    //
+    // R02 / PTC-29 camera convention (source + implementation, 2026-11-26):
+    //   Lab update_camera orientations are quat_w_world (C2): +X forward, +Y left,
+    //   +Z up, xyzw. They are not OpenGL.
+    //   Atom View::SetCameraTransform (View.cpp) takes a Z-up camera matrix whose
+    //   identity faces +Y with Z up (+X right) and then applies RotX(+pi/2) to
+    //   produce the Y-up, look-(-Z) view matrix. Therefore
+    //     R_atom = R_world * RotZ(-pi/2), T_atom translation = p_world.
+    //   Projection is written with View::SetViewToClipMatrix using reverse-Z
+    //   MakeFrustumMatrixRH from (fx,fy,cx,cy,near,far,width,height). Do not
+    //   hard-code live pipeline instance names when resolving the RTT tree.
+    //
+
     bool NativeHost::DumpLivePassTree(AZStd::string& result, AZStd::string& error) const
     {
         if (!m_open)
@@ -2285,6 +2302,292 @@ namespace IsaacLabBridge::Host
 
         AZStd::scoped_lock lock(m_offscreenMutex);
         m_offscreenViews.emplace(viewId, AZStd::move(state));
+        return true;
+    }
+
+    bool NativeHost::SetOffscreenCameraPose(
+        std::int32_t viewId,
+        const float posXyz[3],
+        const float quatXyzw[4],
+        OffscreenCameraPoseInfo& info,
+        AZStd::string& error)
+    {
+        info = OffscreenCameraPoseInfo{};
+        if (!m_open)
+        {
+            error = "native host is not open";
+            return false;
+        }
+        if (!posXyz || !quatXyzw)
+        {
+            error = "set_offscreen_camera_pose requires pos_xyz[3] and quat_xyzw[4]";
+            return false;
+        }
+        for (int i = 0; i < 3; ++i)
+        {
+            if (!std::isfinite(posXyz[i]))
+            {
+                error = "camera position must be finite";
+                return false;
+            }
+            info.inputPos[i] = posXyz[i];
+        }
+        for (int i = 0; i < 4; ++i)
+        {
+            if (!std::isfinite(quatXyzw[i]))
+            {
+                error = "camera quaternion must be finite";
+                return false;
+            }
+            info.inputQuatXyzw[i] = quatXyzw[i];
+        }
+        const float quatNormSq =
+            quatXyzw[0] * quatXyzw[0] + quatXyzw[1] * quatXyzw[1] +
+            quatXyzw[2] * quatXyzw[2] + quatXyzw[3] * quatXyzw[3];
+        if (std::fabs(quatNormSq - 1.0f) > QuatNormTolerance)
+        {
+            error = "camera quaternion is not unit length (xyzw, tolerance 1e-4)";
+            return false;
+        }
+
+        AZStd::shared_ptr<OffscreenViewState> state;
+        {
+            AZStd::scoped_lock lock(m_offscreenMutex);
+            auto it = m_offscreenViews.find(viewId);
+            if (it == m_offscreenViews.end() || !it->second)
+            {
+                error = "offscreen view does not exist";
+                return false;
+            }
+            if (it->second->destroying.load())
+            {
+                error = "offscreen view is being destroyed";
+                return false;
+            }
+            state = it->second;
+        }
+        if (!state->view)
+        {
+            error = "offscreen view has no Atom View";
+            return false;
+        }
+
+        // C2 / A.7: input is quat_w_world (Isaac Lab world camera convention:
+        // +X forward, +Y left, +Z up), NOT OpenGL / USD -Z forward.
+        //
+        // Atom View::SetCameraTransform (View.cpp) expects a Z-up world camera
+        // matrix whose identity "faces along the positive-Y axis and Z is up"
+        // (local +X right, +Y forward, +Z up). It then multiplies RotX(+pi/2)
+        // internally to go from that Z-up camera to the Y-up, look-(-Z) view matrix.
+        // Callers must pass the Z-up camera transform, not a pre-converted view matrix.
+        //
+        // Fixed change-of-basis from Atom local to world-convention local:
+        //   C = RotZ(-pi/2) = [[ 0, 1, 0],
+        //                      [-1, 0, 0],
+        //                      [ 0, 0, 1]]
+        //   R_atom = R_world * C
+        //   T_atom translation = p_world (same origin)
+        // Identity quat_w_world therefore looks along world +X with +Z up, +Y left.
+        const AZ::Quaternion quatWorld(
+            quatXyzw[0], quatXyzw[1], quatXyzw[2], quatXyzw[3]);
+        const AZ::Quaternion quatWorldN = quatWorld.GetNormalized();
+        const AZ::Quaternion quatBasis = AZ::Quaternion::CreateRotationZ(-AZ::Constants::HalfPi);
+        const AZ::Quaternion quatAtom = (quatWorldN * quatBasis).GetNormalized();
+        const AZ::Vector3 translation(posXyz[0], posXyz[1], posXyz[2]);
+        const AZ::Transform cameraTm =
+            AZ::Transform::CreateFromQuaternionAndTranslation(quatAtom, translation).GetOrthogonalized();
+        const AZ::Matrix3x4 cameraTransform = AZ::Matrix3x4::CreateFromTransform(cameraTm);
+        state->view->SetCameraTransform(cameraTransform);
+
+        const AZ::Matrix3x4 zUpToYUp = AZ::Matrix3x4::CreateRotationX(AZ::Constants::HalfPi);
+        const AZ::Matrix3x4 yUpWorld = cameraTransform * zUpToYUp;
+        float viewToWorldRaw[16] = {
+            1, 0, 0, 0,
+            0, 1, 0, 0,
+            0, 0, 1, 0,
+            0, 0, 0, 1
+        };
+        yUpWorld.StoreToRowMajorFloat12(viewToWorldRaw);
+        const AZ::Matrix4x4 viewToWorld = AZ::Matrix4x4::CreateFromRowMajorFloat16(viewToWorldRaw);
+        const AZ::Matrix4x4 worldToView = viewToWorld.GetInverseFast();
+
+        info.basisQuatXyzw[0] = quatBasis.GetX();
+        info.basisQuatXyzw[1] = quatBasis.GetY();
+        info.basisQuatXyzw[2] = quatBasis.GetZ();
+        info.basisQuatXyzw[3] = quatBasis.GetW();
+        info.appliedQuatXyzw[0] = quatAtom.GetX();
+        info.appliedQuatXyzw[1] = quatAtom.GetY();
+        info.appliedQuatXyzw[2] = quatAtom.GetZ();
+        info.appliedQuatXyzw[3] = quatAtom.GetW();
+        const AZ::Matrix3x3 rot = AZ::Matrix3x3::CreateFromQuaternion(quatAtom);
+        for (int r = 0; r < 3; ++r)
+        {
+            for (int c = 0; c < 3; ++c)
+            {
+                info.appliedRotation3x3[r * 3 + c] = rot.GetElement(r, c);
+            }
+        }
+        cameraTransform.StoreToRowMajorFloat12(info.atomCameraTransform3x4);
+        for (int r = 0; r < 4; ++r)
+        {
+            for (int c = 0; c < 4; ++c)
+            {
+                info.viewToWorld[r * 4 + c] = viewToWorld.GetElement(r, c);
+                info.worldToView[r * 4 + c] = worldToView.GetElement(r, c);
+            }
+        }
+
+        // Prefer the matrices actually stored on the View after SetCameraTransform.
+        const AZ::Matrix4x4 viewToWorldLive = state->view->GetViewToWorldMatrix();
+        const AZ::Matrix4x4 worldToViewLive = state->view->GetWorldToViewMatrix();
+        for (int r = 0; r < 4; ++r)
+        {
+            for (int c = 0; c < 4; ++c)
+            {
+                info.viewToWorld[r * 4 + c] = viewToWorldLive.GetElement(r, c);
+                info.worldToView[r * 4 + c] = worldToViewLive.GetElement(r, c);
+            }
+        }
+
+        AZ_Printf(
+            "IsaacLabBridge",
+            "R02 set_offscreen_camera_pose view_id=%d convention=world quat_w_world="
+            "(%.6f, %.6f, %.6f, %.6f) pos=(%.6f, %.6f, %.6f) "
+            "atom_basis=RotZ(-pi/2) quat_xyzw=(%.6f, %.6f, %.6f, %.6f) "
+            "applied_quat_xyzw=(%.6f, %.6f, %.6f, %.6f) "
+            "R_atom=R_world*RotZ(-pi/2) (Atom identity: +Y forward, +Z up, +X right; "
+            "Lab world camera identity: +X forward, +Z up, +Y left). "
+            "Input is NOT treated as OpenGL/USD -Z forward.\n",
+            viewId,
+            info.inputQuatXyzw[0], info.inputQuatXyzw[1], info.inputQuatXyzw[2], info.inputQuatXyzw[3],
+            info.inputPos[0], info.inputPos[1], info.inputPos[2],
+            info.basisQuatXyzw[0], info.basisQuatXyzw[1], info.basisQuatXyzw[2], info.basisQuatXyzw[3],
+            info.appliedQuatXyzw[0], info.appliedQuatXyzw[1], info.appliedQuatXyzw[2], info.appliedQuatXyzw[3]);
+        return true;
+    }
+
+    bool NativeHost::SetOffscreenCameraProjection(
+        std::int32_t viewId,
+        float fx, float fy, float cx, float cy,
+        float nearZ, float farZ,
+        std::int32_t width, std::int32_t height,
+        OffscreenCameraProjectionInfo& info,
+        AZStd::string& error)
+    {
+        info = OffscreenCameraProjectionInfo{};
+        if (!m_open)
+        {
+            error = "native host is not open";
+            return false;
+        }
+        if (!(std::isfinite(fx) && fx > 0.0f && std::isfinite(fy) && fy > 0.0f &&
+              std::isfinite(cx) && std::isfinite(cy) &&
+              std::isfinite(nearZ) && std::isfinite(farZ) && nearZ > 0.0f && farZ > nearZ))
+        {
+            error = "projection requires finite fx,fy>0, finite cx,cy, and 0<near<far";
+            return false;
+        }
+        if (width <= 0 || height <= 0)
+        {
+            error = "projection width and height must be positive";
+            return false;
+        }
+
+        AZStd::shared_ptr<OffscreenViewState> state;
+        {
+            AZStd::scoped_lock lock(m_offscreenMutex);
+            auto it = m_offscreenViews.find(viewId);
+            if (it == m_offscreenViews.end() || !it->second)
+            {
+                error = "offscreen view does not exist";
+                return false;
+            }
+            if (it->second->destroying.load())
+            {
+                error = "offscreen view is being destroyed";
+                return false;
+            }
+            state = it->second;
+        }
+        if (!state->view)
+        {
+            error = "offscreen view has no Atom View";
+            return false;
+        }
+        if (width != state->width || height != state->height)
+        {
+            error = AZStd::string::format(
+                "projection width/height %dx%d does not match offscreen view %dx%d",
+                width, height, state->width, state->height);
+            return false;
+        }
+
+        // Image convention: u right, v down. Atom view space after SetCameraTransform:
+        // x right, y up, negative z forward (View.cpp / MakePerspectiveFovMatrixRH).
+        //   u = fx * (x / -z) + cx
+        //   v = fy * (-y / -z) + cy
+        // Frustum planes at the near plane (view z = -near):
+        const float left = nearZ * (0.0f - cx) / fx;
+        const float right = nearZ * (static_cast<float>(width) - cx) / fx;
+        const float bottom = nearZ * (cy - static_cast<float>(height)) / fy;
+        const float top = nearZ * (cy - 0.0f) / fy;
+        if (!(right > left && top > bottom))
+        {
+            error = "computed view frustum is degenerate (check fx,fy,cx,cy,width,height)";
+            return false;
+        }
+
+        const bool squarePixels = std::fabs(fx - fy) <= 1.0e-4f * (std::fabs(fx) + std::fabs(fy) + 1.0f);
+        const bool centeredPrincipal =
+            std::fabs(cx - 0.5f * static_cast<float>(width)) <= 0.5f &&
+            std::fabs(cy - 0.5f * static_cast<float>(height)) <= 0.5f;
+        const bool usedCustomFrustum = !squarePixels || !centeredPrincipal;
+
+        AZ::Matrix4x4 viewToClip = AZ::Matrix4x4::CreateIdentity();
+        // CameraComponentController always builds reverse-Z RH projection matrices.
+        if (!AZ::MakeFrustumMatrixRH(viewToClip, left, right, bottom, top, nearZ, farZ, true))
+        {
+            error = "MakeFrustumMatrixRH failed; custom projection is fail-closed";
+            return false;
+        }
+        state->view->SetViewToClipMatrix(viewToClip);
+
+        info.fx = fx;
+        info.fy = fy;
+        info.cx = cx;
+        info.cy = cy;
+        info.nearZ = nearZ;
+        info.farZ = farZ;
+        info.width = width;
+        info.height = height;
+        info.reverseDepth = true;
+        info.squarePixels = squarePixels;
+        info.centeredPrincipal = centeredPrincipal;
+        info.usedCustomFrustum = usedCustomFrustum;
+        info.left = left;
+        info.right = right;
+        info.bottom = bottom;
+        info.top = top;
+        const AZ::Matrix4x4 viewToClipLive = state->view->GetViewToClipMatrix();
+        const AZ::Matrix4x4 worldToClipLive = state->view->GetWorldToClipMatrix();
+        for (int r = 0; r < 4; ++r)
+        {
+            for (int c = 0; c < 4; ++c)
+            {
+                info.viewToClip[r * 4 + c] = viewToClipLive.GetElement(r, c);
+                info.worldToClip[r * 4 + c] = worldToClipLive.GetElement(r, c);
+            }
+        }
+
+        AZ_Printf(
+            "IsaacLabBridge",
+            "R02 set_offscreen_camera_projection view_id=%d fx=%.6f fy=%.6f cx=%.6f cy=%.6f "
+            "near=%.6f far=%.6f width=%d height=%d reverseDepth=1 square_pixels=%d "
+            "centered_principal=%d custom_frustum=%d frustum(l,r,b,t)=(%.6f, %.6f, %.6f, %.6f) "
+            "via View::SetViewToClipMatrix + MakeFrustumMatrixRH.\n",
+            viewId, fx, fy, cx, cy, nearZ, farZ, width, height,
+            squarePixels ? 1 : 0, centeredPrincipal ? 1 : 0, usedCustomFrustum ? 1 : 0,
+            left, right, bottom, top);
         return true;
     }
 
