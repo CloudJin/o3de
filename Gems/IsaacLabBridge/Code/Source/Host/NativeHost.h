@@ -95,6 +95,14 @@ namespace IsaacLabBridge::Host
         //! Read actual viewport camera/swapchain state without modifying render settings or enabling queries.
         bool RuntimeMetadata(AZStd::string& result, AZStd::string& error) const;
 
+        //! R00 / PTC-26 read-only diagnostic. Requires the host to be open and at least one successful
+        //! Tick() after the isaaclabempty pipeline has been compiled/executed. Returns JSON describing
+        //! the live Atom Pass tree, each slot's image descriptor (width/height/format/sampleCount),
+        //! attachment lifetime, size/format/MSAA sources, resolve flags, and color clear values.
+        //! Does not create views, change pipeline bindings, invoke request_frame_capture, or start a
+        //! second Host. Freeze conclusions from the live dump are recorded in NativeHost.cpp.
+        bool DumpLivePassTree(AZStd::string& result, AZStd::string& error) const;
+
         bool UpdateTransforms(
             std::int64_t frameId,
             const std::int64_t* ids,

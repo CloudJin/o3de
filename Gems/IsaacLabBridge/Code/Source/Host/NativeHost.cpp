@@ -51,8 +51,15 @@
 #include <Atom/RPI.Public/WindowContext.h>
 #include <Atom/RPI.Public/RenderPipeline.h>
 #include <Atom/RPI.Public/Pass/ParentPass.h>
+#include <Atom/RPI.Public/Pass/PassAttachment.h>
+#include <Atom/RPI.Public/Pass/MSAAResolvePass.h>
+#include <Atom/RPI.Public/Pass/Specific/MSAAResolveFullScreenPass.h>
+#include <Atom/RPI.Public/Pass/Specific/RenderToTexturePass.h>
+#include <Atom/RPI.Public/Pass/Specific/SwapChainPass.h>
 #include <Atom/RHI/Factory.h>
 #include <Atom/RHI/SwapChain.h>
+#include <Atom/RHI.Reflect/AttachmentEnums.h>
+#include <Atom/RHI.Reflect/Format.h>
 #include <Atom/RPI.Public/ViewportContextBus.h>
 #include <Atom/Bootstrap/DefaultWindowBus.h>
 
@@ -1214,6 +1221,588 @@ namespace IsaacLabBridge::Host
         w.Key("completion_tick"); w.Uint(m_captureCompletionTick);
         w.Key("request_qpc"); w.Int64(m_captureRequestQpc);
         w.Key("completion_qpc"); w.Int64(m_captureCompletionQpc);
+        w.EndObject();
+        result.assign(buffer.GetString(), buffer.GetSize());
+        return true;
+    }
+
+
+    namespace
+    {
+        const char* PassSlotTypeName(AZ::RPI::PassSlotType type)
+        {
+            switch (type)
+            {
+            case AZ::RPI::PassSlotType::Input: return "Input";
+            case AZ::RPI::PassSlotType::Output: return "Output";
+            case AZ::RPI::PassSlotType::InputOutput: return "InputOutput";
+            default: return "Uninitialized";
+            }
+        }
+
+        const char* LifetimeName(AZ::RHI::AttachmentLifetimeType lifetime)
+        {
+            switch (lifetime)
+            {
+            case AZ::RHI::AttachmentLifetimeType::Transient: return "Transient";
+            case AZ::RHI::AttachmentLifetimeType::Imported: return "Imported";
+            default: return "Unknown";
+            }
+        }
+
+        const char* LoadActionName(AZ::RHI::AttachmentLoadAction action)
+        {
+            switch (action)
+            {
+            case AZ::RHI::AttachmentLoadAction::Load: return "Load";
+            case AZ::RHI::AttachmentLoadAction::Clear: return "Clear";
+            case AZ::RHI::AttachmentLoadAction::DontCare: return "DontCare";
+            case AZ::RHI::AttachmentLoadAction::None: return "None";
+            default: return "Unknown";
+            }
+        }
+
+        const char* StoreActionName(AZ::RHI::AttachmentStoreAction action)
+        {
+            switch (action)
+            {
+            case AZ::RHI::AttachmentStoreAction::Store: return "Store";
+            case AZ::RHI::AttachmentStoreAction::DontCare: return "DontCare";
+            case AZ::RHI::AttachmentStoreAction::None: return "None";
+            default: return "Unknown";
+            }
+        }
+
+        const char* SafeFormatName(AZ::RHI::Format format)
+        {
+            const char* name = AZ::RHI::ToString(format);
+            return name ? name : "Unknown";
+        }
+
+        const char* SafeCStr(const char* value)
+        {
+            return value ? value : "";
+        }
+
+        void WriteNullOrString(rapidjson::Writer<rapidjson::StringBuffer>& w, const char* value)
+        {
+            if (value && value[0] != '\0')
+            {
+                w.String(value);
+            }
+            else
+            {
+                w.Null();
+            }
+        }
+
+        void WriteImageDescriptor(rapidjson::Writer<rapidjson::StringBuffer>& w, const AZ::RHI::ImageDescriptor& desc)
+        {
+            w.StartObject();
+            w.Key("width"); w.Uint(desc.m_size.m_width);
+            w.Key("height"); w.Uint(desc.m_size.m_height);
+            w.Key("depth"); w.Uint(desc.m_size.m_depth);
+            w.Key("format"); w.String(SafeFormatName(desc.m_format));
+            w.Key("sample_count"); w.Uint(desc.m_multisampleState.m_samples);
+            w.Key("mip_levels"); w.Uint(desc.m_mipLevels);
+            w.Key("array_size"); w.Uint(desc.m_arraySize);
+            w.EndObject();
+        }
+
+        void WriteClearValue(rapidjson::Writer<rapidjson::StringBuffer>& w, const AZ::RHI::ClearValue& value)
+        {
+            w.StartObject();
+            if (value.m_type == AZ::RHI::ClearValueType::Vector4Float)
+            {
+                w.Key("type"); w.String("Vector4Float");
+                w.Key("rgba"); w.StartArray();
+                for (float channel : value.m_vector4Float)
+                {
+                    w.Double(channel);
+                }
+                w.EndArray();
+            }
+            else if (value.m_type == AZ::RHI::ClearValueType::DepthStencil)
+            {
+                w.Key("type"); w.String("DepthStencil");
+                w.Key("depth"); w.Double(value.m_depthStencil.m_depth);
+                w.Key("stencil"); w.Uint(value.m_depthStencil.m_stencil);
+            }
+            else
+            {
+                w.Key("type"); w.String("Other");
+            }
+            w.EndObject();
+        }
+
+        void ClassifySizeSource(
+            const AZ::RPI::PassAttachment* attachment,
+            const AZ::RHI::SwapChainDimensions* swapchainDims,
+            AZStd::string& kind,
+            AZStd::string& detail)
+        {
+            kind = "local_descriptor";
+            detail.clear();
+            if (!attachment)
+            {
+                kind = "none";
+                return;
+            }
+            if (attachment->m_getSizeFromPipeline && attachment->m_renderPipelineSource)
+            {
+                const auto& settings = attachment->m_renderPipelineSource->GetRenderSettings();
+                const auto window = attachment->m_renderPipelineSource->GetWindowHandle();
+                kind = window ? "pipeline_render_settings_windowed" : "pipeline_render_settings_no_window";
+                detail = AZStd::string::format(
+                    "pipeline=%s size=%ux%u window=%s",
+                    SafeCStr(attachment->m_renderPipelineSource->GetId().GetCStr()),
+                    settings.m_size.m_width,
+                    settings.m_size.m_height,
+                    window ? "yes" : "no");
+                if (swapchainDims && window &&
+                    settings.m_size.m_width == swapchainDims->m_imageWidth &&
+                    settings.m_size.m_height == swapchainDims->m_imageHeight)
+                {
+                    kind = "window_swapchain_via_pipeline_settings";
+                }
+                return;
+            }
+            if (attachment->m_sizeSource)
+            {
+                const auto* sourceAttachment = attachment->m_sizeSource->GetAttachment().get();
+                const char* sourceName = SafeCStr(attachment->m_sizeSource->m_name.GetCStr());
+                const char* sourcePath = sourceAttachment ? SafeCStr(sourceAttachment->m_path.GetCStr()) : "";
+                kind = "connected_attachment";
+                detail = AZStd::string::format("binding=%s path=%s", sourceName, sourcePath);
+                if (sourceAttachment)
+                {
+                    const AZStd::string path(sourcePath);
+                    const AZStd::string name(SafeCStr(sourceAttachment->m_name.GetCStr()));
+                    if (path.find("SwapChain") != AZStd::string::npos || name.find("SwapChain") != AZStd::string::npos ||
+                        (sourceAttachment->m_lifetime == AZ::RHI::AttachmentLifetimeType::Imported &&
+                         swapchainDims &&
+                         sourceAttachment->m_descriptor.m_type == AZ::RHI::AttachmentType::Image &&
+                         sourceAttachment->m_descriptor.m_image.m_size.m_width == swapchainDims->m_imageWidth &&
+                         sourceAttachment->m_descriptor.m_image.m_size.m_height == swapchainDims->m_imageHeight))
+                    {
+                        kind = "window_swapchain_via_connected_attachment";
+                    }
+                    else if (name == "Output" || name == "RenderTarget" || path.find("RenderToTexture") != AZStd::string::npos ||
+                             path.find("RenderTarget") != AZStd::string::npos)
+                    {
+                        kind = "offscreen_output_via_connected_attachment";
+                    }
+                }
+                return;
+            }
+        }
+
+        void WritePassTree(
+            rapidjson::Writer<rapidjson::StringBuffer>& w,
+            const AZ::RPI::Pass* pass,
+            const AZ::RHI::SwapChainDimensions* swapchainDims,
+            AZStd::vector<AZStd::string>& candidates,
+            AZStd::vector<AZStd::string>& clearEvents)
+        {
+            if (!pass)
+            {
+                w.Null();
+                return;
+            }
+
+            const char* typeName = pass->RTTI_GetTypeName();
+            const AZStd::string typeNameStr(typeName ? typeName : "");
+            const bool isResolve =
+                azrtti_cast<const AZ::RPI::MSAAResolvePass*>(pass) != nullptr ||
+                azrtti_cast<const AZ::RPI::MSAAResolveFullScreenPass*>(pass) != nullptr ||
+                (typeNameStr.find("MSAAResolve") != AZStd::string::npos || typeNameStr.find("Resolve") != AZStd::string::npos);
+            const bool isSwapChainRoot = azrtti_cast<const AZ::RPI::SwapChainPass*>(pass) != nullptr;
+            const bool isRenderToTexture = azrtti_cast<const AZ::RPI::RenderToTexturePass*>(pass) != nullptr;
+
+            w.StartObject();
+            w.Key("name"); w.String(SafeCStr(pass->GetName().GetCStr()));
+            w.Key("path"); w.String(SafeCStr(pass->GetPathName().GetCStr()));
+            w.Key("type"); WriteNullOrString(w, typeName);
+            const auto* passTemplate = pass->GetPassTemplate();
+            w.Key("template");
+            WriteNullOrString(w, passTemplate ? passTemplate->m_name.GetCStr() : nullptr);
+            w.Key("enabled"); w.Bool(pass->IsEnabled());
+            w.Key("is_resolve"); w.Bool(isResolve);
+            w.Key("is_swapchain_root"); w.Bool(isSwapChainRoot);
+            w.Key("is_render_to_texture"); w.Bool(isRenderToTexture);
+
+            AZStd::vector<AZStd::string> hierarchy;
+            const AZStd::string path(SafeCStr(pass->GetPathName().GetCStr()));
+            AZStd::string token;
+            for (size_t i = 0; i <= path.size(); ++i)
+            {
+                if (i == path.size() || path[i] == '.')
+                {
+                    if (!token.empty())
+                    {
+                        hierarchy.push_back(token);
+                        token.clear();
+                    }
+                }
+                else
+                {
+                    token.push_back(path[i]);
+                }
+            }
+            w.Key("pass_hierarchy");
+            w.StartArray();
+            for (const auto& name : hierarchy)
+            {
+                w.String(name.c_str());
+            }
+            w.EndArray();
+
+            w.Key("bindings");
+            w.StartArray();
+            for (const auto& binding : pass->GetAttachmentBindings())
+            {
+                w.StartObject();
+                w.Key("slot"); w.String(SafeCStr(binding.m_name.GetCStr()));
+                w.Key("slot_type"); w.String(PassSlotTypeName(binding.m_slotType));
+                w.Key("usage"); w.String(SafeCStr(AZ::RHI::ToString(binding.m_scopeAttachmentUsage)));
+                w.Key("connected_slot");
+                if (binding.m_connectedBinding)
+                {
+                    w.String(SafeCStr(binding.m_connectedBinding->m_name.GetCStr()));
+                }
+                else
+                {
+                    w.Null();
+                }
+                w.Key("connected_attachment_path");
+                if (binding.m_connectedBinding && binding.m_connectedBinding->GetAttachment())
+                {
+                    w.String(SafeCStr(binding.m_connectedBinding->GetAttachment()->m_path.GetCStr()));
+                }
+                else
+                {
+                    w.Null();
+                }
+
+                const auto& loadStore = binding.m_unifiedScopeDesc.m_loadStoreAction;
+                w.Key("load_action"); w.String(LoadActionName(loadStore.m_loadAction));
+                w.Key("store_action"); w.String(StoreActionName(loadStore.m_storeAction));
+                w.Key("clear");
+                if (loadStore.m_loadAction == AZ::RHI::AttachmentLoadAction::Clear)
+                {
+                    WriteClearValue(w, loadStore.m_clearValue);
+                    if (loadStore.m_clearValue.m_type == AZ::RHI::ClearValueType::Vector4Float)
+                    {
+                        clearEvents.push_back(AZStd::string::format(
+                            "%s.%s rgba=[%g, %g, %g, %g]",
+                            SafeCStr(pass->GetPathName().GetCStr()),
+                            SafeCStr(binding.m_name.GetCStr()),
+                            loadStore.m_clearValue.m_vector4Float[0],
+                            loadStore.m_clearValue.m_vector4Float[1],
+                            loadStore.m_clearValue.m_vector4Float[2],
+                            loadStore.m_clearValue.m_vector4Float[3]));
+                    }
+                }
+                else
+                {
+                    w.Null();
+                }
+
+                const auto attachment = binding.GetAttachment();
+                w.Key("attachment");
+                if (!attachment)
+                {
+                    w.Null();
+                }
+                else
+                {
+                    w.StartObject();
+                    w.Key("name"); w.String(SafeCStr(attachment->m_name.GetCStr()));
+                    w.Key("path"); w.String(SafeCStr(attachment->m_path.GetCStr()));
+                    w.Key("type"); w.String(SafeCStr(AZ::RHI::ToString(attachment->GetAttachmentType())));
+                    w.Key("lifetime"); w.String(LifetimeName(attachment->m_lifetime));
+                    w.Key("imported_resource"); w.Bool(attachment->m_importedResource != nullptr);
+                    w.Key("imported_type");
+                    WriteNullOrString(w, attachment->m_importedResource ? attachment->m_importedResource->RTTI_GetTypeName() : nullptr);
+                    w.Key("get_size_from_pipeline"); w.Bool(static_cast<bool>(attachment->m_getSizeFromPipeline));
+                    w.Key("get_format_from_pipeline"); w.Bool(static_cast<bool>(attachment->m_getFormatFromPipeline));
+                    w.Key("get_msaa_from_pipeline"); w.Bool(static_cast<bool>(attachment->m_getMultisampleStateFromPipeline));
+                    AZStd::string sizeKind;
+                    AZStd::string sizeDetail;
+                    ClassifySizeSource(attachment.get(), swapchainDims, sizeKind, sizeDetail);
+                    w.Key("size_source_kind"); w.String(sizeKind.c_str());
+                    w.Key("size_source_detail"); w.String(sizeDetail.c_str());
+                    w.Key("size_source_binding");
+                    WriteNullOrString(w, attachment->m_sizeSource ? attachment->m_sizeSource->m_name.GetCStr() : nullptr);
+                    w.Key("size_source_path");
+                    WriteNullOrString(w, (attachment->m_sizeSource && attachment->m_sizeSource->GetAttachment())
+                        ? attachment->m_sizeSource->GetAttachment()->m_path.GetCStr() : nullptr);
+                    w.Key("format_source_binding");
+                    WriteNullOrString(w, attachment->m_formatSource ? attachment->m_formatSource->m_name.GetCStr() : nullptr);
+                    w.Key("msaa_source_binding");
+                    WriteNullOrString(w, attachment->m_multisampleSource ? attachment->m_multisampleSource->m_name.GetCStr() : nullptr);
+                    w.Key("image_descriptor");
+                    if (attachment->m_descriptor.m_type == AZ::RHI::AttachmentType::Image)
+                    {
+                        WriteImageDescriptor(w, attachment->m_descriptor.m_image);
+                    }
+                    else
+                    {
+                        w.Null();
+                    }
+                    w.EndObject();
+
+                    const AZStd::string slot(SafeCStr(binding.m_name.GetCStr()));
+                    if (slot == "PipelineOutput" || slot == "Output" || slot == "DepthLinear" ||
+                        slot == "LinearDepth" || slot == "Depth" || slot == "DepthMSAA")
+                    {
+                        const auto& image = attachment->m_descriptor.m_image;
+                        candidates.push_back(AZStd::string::format(
+                            "path=%s slot=%s slotType=%s format=%s size=%ux%u samples=%u resolvePass=%s sizeSource=%s lifetime=%s",
+                            SafeCStr(pass->GetPathName().GetCStr()),
+                            slot.c_str(),
+                            PassSlotTypeName(binding.m_slotType),
+                            attachment->m_descriptor.m_type == AZ::RHI::AttachmentType::Image ? SafeFormatName(image.m_format) : "n/a",
+                            attachment->m_descriptor.m_type == AZ::RHI::AttachmentType::Image ? image.m_size.m_width : 0,
+                            attachment->m_descriptor.m_type == AZ::RHI::AttachmentType::Image ? image.m_size.m_height : 0,
+                            attachment->m_descriptor.m_type == AZ::RHI::AttachmentType::Image ? image.m_multisampleState.m_samples : 0,
+                            isResolve ? "true" : "false",
+                            sizeKind.c_str(),
+                            LifetimeName(attachment->m_lifetime)));
+                    }
+                }
+                w.EndObject();
+            }
+            w.EndArray();
+
+            w.Key("children");
+            w.StartArray();
+            if (const auto* parent = azrtti_cast<const AZ::RPI::ParentPass*>(pass))
+            {
+                for (const auto& child : parent->GetChildren())
+                {
+                    WritePassTree(w, child.get(), swapchainDims, candidates, clearEvents);
+                }
+            }
+            w.EndArray();
+            w.EndObject();
+        }
+    }
+
+    // R00 / PTC-26 live Pass-tree freeze from the 2026-11-26 16:45:38 Asia/Shanghai
+    // author-side diagnostic (isaaclabempty, 60 ticks, scene_ready, dx12, 1920x1080
+    // window). Values come from DumpLivePassTree / m_imageDescriptor, not from static
+    // pass templates. The live root pass name carried a process-specific suffix
+    // (MainPipeline_-10); R01 must resolve the live path at runtime and must not
+    // hard-code that suffix.
+    //
+    // Live scene has exactly one pipeline: descriptor Name/RootPassTemplate=MainPipeline,
+    // DefaultAAMethod=MSAA, root class=SwapChainPass. No MainPipelineRenderToTexture /
+    // RenderToTexturePass is instantiated in the current Host path.
+    // PipelineRenderSettings in this session were width=1,height=1,format=Unknown,
+    // sample_count=2 and were NOT the attachment size source (get_size_from_pipeline=false
+    // on the frozen slots).
+    //
+    // Color candidate (resolved 8bit 4ch, NOT the MSAA HDR buffers):
+    //   passHierarchy = ["Root", "<live MainPipeline name>"]  slotName = "PipelineOutput"
+    //   equivalent: ["Root", "<live MainPipeline name>", "CopyToSwapChain"] slotName = "Output"
+    //   descriptor: 1920x1080, R8G8B8A8_UNORM, sampleCount=1, att_name=SwapChainOutput,
+    //   att_path=WindowContextAttachment_<hwnd>. This is the post-tonemap display target
+    //   written by CopyToSwapChain (Input is DisplayMapperOutput R16G16B16A16_FLOAT s=1).
+    // Raw MSAA color (do not capture for Phase 1 rgba): OpaquePass.Forward Diffuse/Specular
+    //   are R16G16B16A16_FLOAT sampleCount=2, sized from the same window swapchain
+    //   attachment, then resolved by MSAAResolveDiffusePass / MSAAResolveSpecularPass to s=1.
+    //
+    // DepthLinear candidate:
+    //   passHierarchy = ["Root", "<live MainPipeline name>", "DepthPrePass"] slotName = "DepthLinear"
+    //   equivalent: [..., "DepthPrePass", "DepthToLinearDepthPass"] slotName = "Output"
+    //   descriptor: 1920x1080, R32_FLOAT, sampleCount=1, att_path=...DepthToLinearDepthPass.LinearDepth.
+    //   Input is resolve-after depth (MSAAResolveDepthPass.ResolvedDepthOutput,
+    //   D32_FLOAT_S8X24_UINT s=1), not DepthMSAA. DepthMSAA / DepthPass.DepthStencil is
+    //   D32_FLOAT_S8X24_UINT sampleCount=2 and must not be used as training depth.
+    //   Color and DepthLinear sizes matched in this session (1920x1080).
+    //
+    // PipelineOutput size source (review R3): in this live window pipeline, PipelineOutput
+    //   is the window swapchain image (att_path WindowContextAttachment_*), and DepthMSAA
+    //   / Forward MSAA color size_source_kind=window_swapchain_via_connected_attachment
+    //   via binding=PipelineOutput to that same attachment. This is NOT an offscreen
+    //   RenderToTexture Output. Code path for a future RTT pipeline (not live here):
+    //   RenderToTexturePass::BuildInternal creates parent Output/RenderTarget from
+    //   PassData OutputWidth/Height/Format (template default 512x512 R8G8B8A8_UNORM,
+    //   to be set to camera W*H); MainPipelineRenderToTexture.pass connects child
+    //   PipelineOutput to Parent Output. R01 must prove the live att_path then becomes
+    //   the RTT RenderTarget rather than WindowContextAttachment_*.
+    //
+    // A.14 background_color=None: the swapchain/PipelineOutput itself is not cleared
+    //   (CopyToSwapChain Output load=DontCare; root PipelineOutput load=Load). No SlowClear
+    //   on the display target was present. Measured lighting-target clears include
+    //   OpaquePass.Forward.DiffuseOutput rgba=[0,0,0,0] and SpecularOutput rgba=[0.4,0.4,0.4,0].
+    //   SkyBoxPass draws with load=Load (no clear). A single default RGB for the final
+    //   image background is therefore not established from descriptors alone; keep A.14
+    //   open for pixel confirmation in R01/R06, but record the clears above.
+    //
+    // A.3 PipelineOutput typeness is R8G8B8A8_UNORM (not R8G8B8A8_UNORM_SRGB). Upstream
+    //   lighting is R16G16B16A16_FLOAT before DisplayMapper. sRGB vs linear encoding,
+    //   alpha meaning, and premultiply remain unverified without pixel evidence (R01/R06).
+    bool NativeHost::DumpLivePassTree(AZStd::string& result, AZStd::string& error) const
+    {
+        if (!m_open)
+        {
+            error = "native host is not open";
+            return false;
+        }
+        if (m_tickCount < 1)
+        {
+            error = "DumpLivePassTree requires at least one successful Tick after the pipeline has compiled";
+            return false;
+        }
+
+        auto* contexts = AZ::RPI::ViewportContextRequests::Get();
+        auto viewport = contexts ? contexts->GetDefaultViewportContext() : nullptr;
+        if (!viewport)
+        {
+            error = "default native viewport is unavailable";
+            return false;
+        }
+        auto scene = viewport->GetRenderScene();
+        if (!scene)
+        {
+            error = "default viewport has no render scene";
+            return false;
+        }
+        if (scene->GetRenderPipelines().empty())
+        {
+            error = "render scene has no live render pipelines";
+            return false;
+        }
+
+        const auto viewportSize = viewport->GetViewportSize();
+        auto window = viewport->GetWindowContext();
+        auto swapchain = window ? window->GetSwapChain() : nullptr;
+        const AZ::RHI::SwapChainDimensions* swapchainDims = nullptr;
+        AZ::RHI::SwapChainDimensions swapchainStorage{};
+        if (swapchain)
+        {
+            swapchainStorage = swapchain->GetDescriptor().m_dimensions;
+            swapchainDims = &swapchainStorage;
+        }
+
+        AZStd::vector<AZStd::string> candidates;
+        AZStd::vector<AZStd::string> clearEvents;
+
+        rapidjson::StringBuffer buffer;
+        rapidjson::Writer<rapidjson::StringBuffer> w(buffer);
+        w.StartObject();
+        w.Key("api"); w.String("dump_live_pass_tree");
+        w.Key("task"); w.String("R00/PTC-26");
+        w.Key("pid"); w.Uint(GetCurrentProcessId());
+        w.Key("tick_count"); w.Uint(m_tickCount);
+        w.Key("level_requested"); w.Bool(m_levelRequested);
+        w.Key("scene_ready"); w.Bool(m_sceneReady.load());
+        w.Key("scene_generation"); w.Uint(m_assignedGeneration.load());
+        w.Key("hwnd"); w.Uint64(reinterpret_cast<std::uintptr_t>(WindowHandle()));
+        w.Key("viewport_id"); w.Uint(viewport->GetId());
+        w.Key("viewport_width"); w.Uint(viewportSize.m_width);
+        w.Key("viewport_height"); w.Uint(viewportSize.m_height);
+        w.Key("scene_name"); w.String(SafeCStr(scene->GetName().GetCStr()));
+        w.Key("rhi");
+        if (AZ::RHI::Factory::IsReady()) { w.String(SafeCStr(AZ::RHI::Factory::Get().GetName().GetCStr())); }
+        else { w.Null(); }
+
+        w.Key("swapchain");
+        if (swapchainDims)
+        {
+            w.StartObject();
+            w.Key("width"); w.Uint(swapchainDims->m_imageWidth);
+            w.Key("height"); w.Uint(swapchainDims->m_imageHeight);
+            w.Key("format"); w.String(SafeFormatName(swapchainDims->m_imageFormat));
+            w.Key("image_count"); w.Uint(swapchainDims->m_imageCount);
+            w.Key("vsync_interval"); w.Uint(swapchain->GetDescriptor().m_verticalSyncInterval);
+            w.EndObject();
+        }
+        else
+        {
+            w.Null();
+        }
+
+        auto currentPipeline = viewport->GetCurrentPipeline();
+        w.Key("current_pipeline_id");
+        WriteNullOrString(w, currentPipeline ? currentPipeline->GetId().GetCStr() : nullptr);
+
+        w.Key("pipelines");
+        w.StartArray();
+        bool anyCompiledAttachment = false;
+        for (const auto& pipeline : scene->GetRenderPipelines())
+        {
+            if (!pipeline)
+            {
+                continue;
+            }
+            w.StartObject();
+            w.Key("id"); w.String(SafeCStr(pipeline->GetId().GetCStr()));
+            const auto& desc = pipeline->GetDescriptor();
+            w.Key("name"); w.String(desc.m_name.c_str());
+            w.Key("root_pass_template"); w.String(desc.m_rootPassTemplate.c_str());
+            w.Key("main_view_tag"); w.String(desc.m_mainViewTagName.c_str());
+            w.Key("default_aa_method"); w.String(desc.m_defaultAAMethod.c_str());
+            w.Key("window_handle"); w.Uint64(reinterpret_cast<std::uintptr_t>(pipeline->GetWindowHandle()));
+            w.Key("is_current_viewport_pipeline"); w.Bool(pipeline.get() == currentPipeline.get());
+            const auto& settings = pipeline->GetRenderSettings();
+            w.Key("pipeline_render_settings");
+            w.StartObject();
+            w.Key("width"); w.Uint(settings.m_size.m_width);
+            w.Key("height"); w.Uint(settings.m_size.m_height);
+            w.Key("format"); w.String(SafeFormatName(settings.m_format));
+            w.Key("sample_count"); w.Uint(settings.m_multisampleState.m_samples);
+            w.EndObject();
+
+            auto root = pipeline->GetRootPass();
+            w.Key("root_pass_type");
+            WriteNullOrString(w, root ? root->RTTI_GetTypeName() : nullptr);
+            w.Key("root_pass_name");
+            WriteNullOrString(w, root ? root->GetName().GetCStr() : nullptr);
+            w.Key("root_pass_path");
+            WriteNullOrString(w, root ? root->GetPathName().GetCStr() : nullptr);
+            if (root)
+            {
+                for (const auto& binding : root->GetAttachmentBindings())
+                {
+                    const auto attachment = binding.GetAttachment();
+                    if (attachment && attachment->m_descriptor.m_type == AZ::RHI::AttachmentType::Image &&
+                        attachment->m_descriptor.m_image.m_size.m_width > 0 &&
+                        attachment->m_descriptor.m_image.m_size.m_height > 0)
+                    {
+                        anyCompiledAttachment = true;
+                        break;
+                    }
+                }
+            }
+            w.Key("tree");
+            WritePassTree(w, root.get(), swapchainDims, candidates, clearEvents);
+            w.EndObject();
+        }
+        w.EndArray();
+
+        if (!anyCompiledAttachment)
+        {
+            error = "live pipelines have no compiled image attachments with non-zero size; pipeline may not have executed yet";
+            return false;
+        }
+
+        w.Key("candidate_slots");
+        w.StartArray();
+        for (const auto& line : candidates)
+        {
+            w.String(line.c_str());
+        }
+        w.EndArray();
+        w.Key("color_clear_events");
+        w.StartArray();
+        for (const auto& line : clearEvents)
+        {
+            w.String(line.c_str());
+        }
+        w.EndArray();
         w.EndObject();
         result.assign(buffer.GetString(), buffer.GetSize());
         return true;

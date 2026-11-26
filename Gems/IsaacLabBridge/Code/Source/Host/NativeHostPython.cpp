@@ -378,6 +378,13 @@ extern "C"
         return PyUnicode_FromStringAndSize(result.c_str(), static_cast<Py_ssize_t>(result.size()));
     }
 
+    static PyObject* NativeDumpLivePassTree(PyObject*, PyObject*)
+    {
+        AZStd::string result, error;
+        if (!IsaacLabBridge::Host::NativeHost::Instance().DumpLivePassTree(result, error)) { return RaiseRuntime(error); }
+        return PyUnicode_FromStringAndSize(result.c_str(), static_cast<Py_ssize_t>(result.size()));
+    }
+
     static PyObject* NativeRemoteConsole(PyObject*, PyObject* args)
     {
         int disable = 0;
@@ -534,6 +541,7 @@ extern "C"
         { "request_frame_capture", NativeRequestFrameCapture, METH_VARARGS, "Request new owned-swapchain PPM/DDS under host log_path; return JSON receipt." },
         { "frame_capture_status", NativeFrameCaptureStatus, METH_NOARGS, "Return asynchronous Atom readback receipt JSON; this is not compositor-present proof." },
         { "runtime_metadata", NativeRuntimeMetadata, METH_NOARGS, "Read current viewport camera, VSync and RHI; never changes settings or enables GPU queries. Returns JSON." },
+        { "dump_live_pass_tree", NativeDumpLivePassTree, METH_NOARGS, "R00 read-only dump of the live Atom Pass tree, attachment descriptors, size sources and clear values after at least one Tick. Returns JSON. Does not capture frames." },
         { "remote_console", NativeRemoteConsole, METH_VARARGS, "Inspect actual host RemoteConsole; optional True disables its host-local CVar. Returns JSON." },
         { "tick_count", NativeTickCount, METH_NOARGS, "Return the number of successful tick() calls in this session." },
         { "level_requested", NativeLevelRequested, METH_NOARGS, "Return True if LoadLevel isaaclabempty was issued." },
