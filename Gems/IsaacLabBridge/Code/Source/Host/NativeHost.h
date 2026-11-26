@@ -14,7 +14,9 @@
 #include <AzCore/std/containers/unordered_map.h>
 #include <AzCore/std/containers/vector.h>
 #include <AzCore/std/parallel/atomic.h>
+#include <AzCore/std/parallel/condition_variable.h>
 #include <AzCore/std/parallel/mutex.h>
+#include <AzCore/std/smart_ptr/shared_ptr.h>
 #include <AzCore/std/smart_ptr/unique_ptr.h>
 #include <AzCore/std/string/string.h>
 #include <AzFramework/Spawnable/RootSpawnableInterface.h>
@@ -92,7 +94,15 @@ namespace IsaacLabBridge::Host
             Idle = 0,
             Pending,
             Success,
-            Failed
+            Failed,
+            Discarded
+        };
+
+        struct OffscreenSubmitOverrides
+        {
+            bool hasSlotOverride = false;
+            AZStd::vector<AZStd::string> passHierarchy;
+            AZStd::string slotName;
         };
 
         struct ReadbackInfo
@@ -112,6 +122,27 @@ namespace IsaacLabBridge::Host
             AZStd::string slotName;
             AZStd::string attachmentPath;
             size_t byteCount = 0;
+            std::uint64_t callbackThreadId = 0;
+            AZStd::string callbackThreadName;
+            std::uint64_t mainThreadId = 0;
+            AZStd::string mainThreadName;
+            bool discarded = false;
+            AZStd::string discardReason;
+        };
+
+        struct HostThreadInfo
+        {
+            std::uint64_t mainThreadId = 0;
+            AZStd::string mainThreadName;
+            std::uint64_t lastCallbackThreadId = 0;
+            AZStd::string lastCallbackThreadName;
+            std::uint64_t nextCaptureId = 0;
+            std::uint64_t pendingCaptureId = 0;
+            std::uint64_t lastDiscardedCaptureId = 0;
+            AZStd::string lastDiscardReason;
+            std::uint64_t discardedCallbackCount = 0;
+            std::uint64_t lateCallbackCount = 0;
+            std::uint32_t outstandingCallbacks = 0;
         };
 
         static constexpr float QuatNormTolerance = 1.0e-4f;
@@ -168,22 +199,41 @@ namespace IsaacLabBridge::Host
 
         //! Submit CapturePassAttachmentWithCallback for exactly one AOV. Does not pump Tick.
         //! Conflicts with a pending file capture or another pending offscreen readback.
+        //! Optional overrides are for fail-closed tests (wrong slot name); production callers pass null.
         bool SubmitOffscreenReadback(
-            std::int32_t viewId, std::uint32_t aovs, const FramePin& pin, std::uint64_t& captureId, AZStd::string& error);
+            std::int32_t viewId,
+            std::uint32_t aovs,
+            const FramePin& pin,
+            std::uint64_t& captureId,
+            AZStd::string& error,
+            const OffscreenSubmitOverrides* overrides = nullptr);
 
-        //! Inspect a submitted capture. Never pumps Tick. Returns true with state=Pending while the
-        //! C++ staging copy has not completed; Success/Failed once the callback has finished.
+        //! Inspect a submitted capture. Never pumps Tick and never returns a pointer into staging.
+        //! Returns true with state=Pending while the C++ staging copy has not completed;
+        //! Success/Failed/Discarded once the callback has finished or been dropped.
         bool PollOffscreenReadback(
             std::uint64_t captureId,
             OffscreenReadbackState& state,
             ReadbackInfo& info,
-            const void*& data,
-            size_t& bytes,
             AZStd::string& error);
 
         //! Copy CPU staging into a caller-owned contiguous buffer on the calling thread.
+        //! The destination is independent of the C++ staging allocation.
         bool CopyOffscreenReadback(
             std::uint64_t captureId, void* dst, size_t dstBytes, ReadbackInfo& info, AZStd::string& error);
+
+        //! Test / diagnostics: host tick thread, last callback thread, capture ids, discard counters.
+        bool GetHostThreadInfo(HostThreadInfo& info, AZStd::string& error) const;
+
+        //! Test-only: deliver a synthetic/late callback through the same capture_id/frame_id
+        //! validation path used by the Atom DeviceFence callback. Never touches Python/GIL.
+        bool DebugInjectOffscreenReadback(
+            std::uint64_t captureId,
+            const FramePin& pin,
+            OffscreenReadbackState state,
+            const void* data,
+            size_t bytes,
+            AZStd::string& error);
 
         bool UpdateTransforms(
             std::int64_t frameId,
@@ -196,7 +246,9 @@ namespace IsaacLabBridge::Host
 
         bool GetWorldTransforms(const std::int64_t* ids, size_t count, float* matrices4x4, AZStd::string& error) const;
 
-        //! Launcher shutdown order: Release ISystem, GameApplication::Stop, unload CrySystem.
+        //! Launcher shutdown order: wait for outstanding offscreen callbacks, then
+        //! Release ISystem, GameApplication::Stop, unload CrySystem.
+        //! Historical N02 resource-release assertion gap remains open; this does not close it.
         void Close();
 
         bool IsOpen() const;
@@ -229,11 +281,18 @@ namespace IsaacLabBridge::Host
 
         struct OffscreenViewState;
         struct OffscreenCaptureState;
+        struct OffscreenLifetime;
 
         void DestroyAllOffscreenViews();
         bool ResolveLiveOffscreenSlots(OffscreenViewState& view, AZStd::string& error) const;
         void OnOffscreenAttachmentReadback(std::uint64_t captureId, const AZ::RPI::AttachmentReadback::ReadbackResult& result);
         bool FillReadbackInfoLocked(const OffscreenCaptureState& capture, ReadbackInfo& info) const;
+        void EnsureOffscreenLifetimeLocked();
+        void RecordHostThread();
+        void DiscardCaptureLocked(OffscreenCaptureState& capture, const char* reason);
+        bool WaitForOffscreenDrainLocked(AZStd::unique_lock<AZStd::mutex>& lock, std::int32_t viewId, unsigned timeoutMs);
+        void BeginOutstandingCallbackLocked();
+        void EndOutstandingCallbackLocked();
 
         bool m_open = false;
         bool m_levelRequested = false;
@@ -282,10 +341,23 @@ namespace IsaacLabBridge::Host
         std::int64_t m_captureRequestQpc = 0;
         std::int64_t m_captureCompletionQpc = 0;
 
-        AZStd::unordered_map<std::int32_t, AZStd::unique_ptr<OffscreenViewState>> m_offscreenViews;
-        AZStd::unordered_map<std::uint64_t, AZStd::unique_ptr<OffscreenCaptureState>> m_offscreenCaptures;
+        AZStd::unordered_map<std::int32_t, AZStd::shared_ptr<OffscreenViewState>> m_offscreenViews;
+        AZStd::unordered_map<std::uint64_t, AZStd::shared_ptr<OffscreenCaptureState>> m_offscreenCaptures;
         mutable AZStd::mutex m_offscreenMutex;
+        AZStd::condition_variable m_offscreenCv;
+        AZStd::shared_ptr<OffscreenLifetime> m_offscreenLifetime;
         std::uint64_t m_nextOffscreenCaptureId = 1;
         std::uint64_t m_pendingOffscreenCaptureId = 0;
+        std::uint32_t m_outstandingOffscreenCallbacks = 0;
+        std::uint32_t m_offscreenViewsInUse = 0;
+        std::uint64_t m_hostThreadId = 0;
+        AZStd::string m_hostThreadName;
+        std::uint64_t m_lastCallbackThreadId = 0;
+        AZStd::string m_lastCallbackThreadName;
+        std::uint64_t m_lastDiscardedCaptureId = 0;
+        AZStd::string m_lastDiscardReason;
+        std::uint64_t m_discardedCallbackCount = 0;
+        std::uint64_t m_lateCallbackCount = 0;
+        AZStd::atomic<bool> m_shuttingDown{ false };
     };
 }

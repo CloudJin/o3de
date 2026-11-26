@@ -41,7 +41,9 @@
 #include <AzCore/Settings/SettingsRegistry.h>
 #include <AzCore/Settings/SettingsRegistryMergeUtils.h>
 #include <AzCore/Component/ComponentApplicationLifecycle.h>
+#include <AzCore/std/smart_ptr/shared_ptr.h>
 #include <AzCore/std/smart_ptr/unique_ptr.h>
+#include <AzCore/std/smart_ptr/weak_ptr.h>
 #include <AzFramework/API/ApplicationAPI.h>
 #include <AzFramework/Components/NativeUISystemComponent.h>
 #include <AzFramework/Components/TransformComponent.h>
@@ -72,6 +74,7 @@
 #include <IConsole.h>
 
 #include <cmath>
+#include <cstdio>
 #include <limits>
 
 #ifndef WIN32_LEAN_AND_MEAN
@@ -158,6 +161,57 @@ namespace IsaacLabBridge::Host
         {
             return std::isfinite(v[0]) && std::isfinite(v[1]) && std::isfinite(v[2]) && std::isfinite(v[3]);
         }
+
+        void TraceShutdown(const char* msg)
+        {
+            FILE* file = nullptr;
+            if (fopen_s(&file, "C:\\Users\\cloud.jin\\Workspace\\tmp\\r05_native_context_20261126\\native_shutdown_trace.txt", "a") == 0 && file)
+            {
+                SYSTEMTIME st{};
+                ::GetLocalTime(&st);
+                fprintf(
+                    file,
+                    "%04d-%02d-%02d %02d:%02d:%02d.%03d %s\n",
+                    st.wYear, st.wMonth, st.wDay, st.wHour, st.wMinute, st.wSecond, st.wMilliseconds,
+                    msg);
+                fflush(file);
+                fclose(file);
+            }
+        }
+
+        AZStd::string QueryCurrentThreadName()
+        {
+            PWSTR desc = nullptr;
+            AZStd::string name;
+            const HRESULT hr = ::GetThreadDescription(::GetCurrentThread(), &desc);
+            if (SUCCEEDED(hr) && desc != nullptr && desc[0] != L'\0')
+            {
+                const int bytes = ::WideCharToMultiByte(CP_UTF8, 0, desc, -1, nullptr, 0, nullptr, nullptr);
+                if (bytes > 1)
+                {
+                    name.resize(static_cast<size_t>(bytes - 1));
+                    ::WideCharToMultiByte(CP_UTF8, 0, desc, -1, name.data(), bytes, nullptr, nullptr);
+                }
+            }
+            if (desc)
+            {
+                ::LocalFree(desc);
+            }
+            return name;
+        }
+
+        void EnsureCurrentThreadName(const wchar_t* fallback)
+        {
+            if (fallback == nullptr || fallback[0] == L'\0')
+            {
+                return;
+            }
+            if (!QueryCurrentThreadName().empty())
+            {
+                return;
+            }
+            ::SetThreadDescription(::GetCurrentThread(), fallback);
+        }
     }
 
 
@@ -180,6 +234,13 @@ namespace IsaacLabBridge::Host
         AZStd::string depthAttachmentPath;
         AZ::RHI::Format depthFormat = AZ::RHI::Format::Unknown;
         std::uint32_t depthSampleCount = 0;
+        AZStd::atomic<bool> destroying{ false };
+    };
+
+    struct NativeHost::OffscreenLifetime
+    {
+        AZStd::atomic<bool> valid{ true };
+        AZStd::atomic<std::uint64_t> generation{ 1 };
     };
 
     struct NativeHost::OffscreenCaptureState
@@ -196,7 +257,14 @@ namespace IsaacLabBridge::Host
         AZStd::string slotName;
         AZStd::string attachmentPath;
         AZStd::atomic<bool> completed{ false };
+        AZStd::atomic<bool> abandoned{ false };
+        std::uint64_t lifetimeGeneration = 0;
+        AZStd::shared_ptr<OffscreenLifetime> lifetime;
         AZ::Render::FrameCaptureId atomCaptureId = AZ::Render::InvalidFrameCaptureId;
+        std::uint64_t callbackThreadId = 0;
+        AZStd::string callbackThreadName;
+        bool discarded = false;
+        AZStd::string discardReason;
     };
 
     NativeHost& NativeHost::Instance()
@@ -344,6 +412,12 @@ namespace IsaacLabBridge::Host
         }
 
         m_open = true;
+        m_shuttingDown.store(false, AZStd::memory_order_release);
+        RecordHostThread();
+        {
+            AZStd::scoped_lock lock(m_offscreenMutex);
+            EnsureOffscreenLifetimeLocked();
+        }
         if (!LoadMinScene(error))
         {
             Shutdown();
@@ -2200,7 +2274,7 @@ namespace IsaacLabBridge::Host
         }
         pipeline->SetDefaultView(view);
 
-        auto state = AZStd::make_unique<OffscreenViewState>();
+        auto state = AZStd::make_shared<OffscreenViewState>();
         state->viewId = viewId;
         state->width = desc.width;
         state->height = desc.height;
@@ -2214,47 +2288,191 @@ namespace IsaacLabBridge::Host
         return true;
     }
 
+    void NativeHost::EnsureOffscreenLifetimeLocked()
+    {
+        if (!m_offscreenLifetime)
+        {
+            m_offscreenLifetime = AZStd::make_shared<OffscreenLifetime>();
+        }
+    }
+
+    void NativeHost::RecordHostThread()
+    {
+        EnsureCurrentThreadName(L"NativeHost Tick Thread");
+        m_hostThreadId = static_cast<std::uint64_t>(::GetCurrentThreadId());
+        m_hostThreadName = QueryCurrentThreadName();
+        if (m_hostThreadName.empty())
+        {
+            m_hostThreadName = "NativeHost Tick Thread";
+        }
+    }
+
+    void NativeHost::BeginOutstandingCallbackLocked()
+    {
+        ++m_outstandingOffscreenCallbacks;
+    }
+
+    void NativeHost::EndOutstandingCallbackLocked()
+    {
+        if (m_outstandingOffscreenCallbacks > 0)
+        {
+            --m_outstandingOffscreenCallbacks;
+        }
+        m_offscreenCv.notify_all();
+    }
+
+    void NativeHost::DiscardCaptureLocked(OffscreenCaptureState& capture, const char* reason)
+    {
+        capture.discarded = true;
+        capture.discardReason = reason ? reason : "discarded";
+        capture.state = OffscreenReadbackState::Discarded;
+        capture.staging.clear();
+        capture.completed.store(true, AZStd::memory_order_release);
+        m_lastDiscardedCaptureId = capture.captureId;
+        m_lastDiscardReason = capture.discardReason;
+        ++m_discardedCallbackCount;
+        AZ_Printf(
+            "IsaacLabBridge",
+            "Offscreen readback discarded capture_id=%llu frame_id=%lld reason=%s\n",
+            static_cast<unsigned long long>(capture.captureId),
+            static_cast<long long>(capture.pin.frameId),
+            capture.discardReason.c_str());
+    }
+
+    bool NativeHost::WaitForOffscreenDrainLocked(
+        AZStd::unique_lock<AZStd::mutex>& lock, std::int32_t viewId, unsigned timeoutMs)
+    {
+        const ULONGLONG deadline = ::GetTickCount64() + timeoutMs;
+        while (true)
+        {
+            bool callbacksPending = false;
+            if (viewId < 0)
+            {
+                callbacksPending = m_outstandingOffscreenCallbacks > 0 || m_offscreenViewsInUse > 0;
+            }
+            else
+            {
+                callbacksPending = m_offscreenViewsInUse > 0;
+                if (m_outstandingOffscreenCallbacks > 0)
+                {
+                    for (const auto& entry : m_offscreenCaptures)
+                    {
+                        if (entry.second && entry.second->viewId == viewId && !entry.second->completed.load())
+                        {
+                            callbacksPending = true;
+                            break;
+                        }
+                    }
+                    // A callback may still be running after completed was set; drain the global counter
+                    // when this view has no incomplete captures but outstanding is still non-zero and
+                    // no other view is alive. For a single-view test this waits fully.
+                    if (!callbacksPending && m_offscreenViews.size() <= 1)
+                    {
+                        callbacksPending = m_outstandingOffscreenCallbacks > 0;
+                    }
+                }
+            }
+            if (!callbacksPending)
+            {
+                return true;
+            }
+            if (::GetTickCount64() >= deadline)
+            {
+                AZ_Printf(
+                    "IsaacLabBridge",
+                    "Timed out waiting for offscreen callbacks (outstanding=%u viewsInUse=%u viewId=%d). "
+                    "Late callbacks will be dropped; N02 resource-release gap remains open.\n",
+                    m_outstandingOffscreenCallbacks,
+                    m_offscreenViewsInUse,
+                    viewId);
+                return false;
+            }
+            // Unlock so Tick() can run the Atom frame that retires the DeviceFence
+            // callback. Close/destroy must not tear down the pipeline or ISystem
+            // while that callback is still outstanding.
+            lock.unlock();
+            const bool onHostThread =
+                m_hostThreadId != 0 &&
+                static_cast<std::uint64_t>(::GetCurrentThreadId()) == m_hostThreadId;
+            if (m_open && s_app && s_system && onHostThread)
+            {
+                AZStd::string ignored;
+                Tick(ignored);
+            }
+            else
+            {
+                ::Sleep(20);
+            }
+            lock.lock();
+        }
+    }
+
     void NativeHost::DestroyAllOffscreenViews()
     {
-        AZStd::vector<std::int32_t> ids;
+        AZStd::vector<AZ::RPI::RenderPipelinePtr> pipelines;
         {
-            AZStd::scoped_lock lock(m_offscreenMutex);
-            ids.reserve(m_offscreenViews.size());
-            for (const auto& entry : m_offscreenViews)
+            AZStd::unique_lock lock(m_offscreenMutex);
+            if (m_offscreenLifetime)
             {
-                ids.push_back(entry.first);
+                m_offscreenLifetime->valid.store(false, AZStd::memory_order_release);
+                m_offscreenLifetime->generation.fetch_add(1, AZStd::memory_order_acq_rel);
             }
             m_pendingOffscreenCaptureId = 0;
             for (auto& entry : m_offscreenCaptures)
             {
-                if (entry.second && !entry.second->completed.load())
+                if (!entry.second)
+                {
+                    continue;
+                }
+                entry.second->abandoned.store(true, AZStd::memory_order_release);
+                if (!entry.second->completed.load())
                 {
                     entry.second->state = OffscreenReadbackState::Failed;
-                    entry.second->completed.store(true);
+                    entry.second->completed.store(true, AZStd::memory_order_release);
+                }
+            }
+            for (auto& entry : m_offscreenViews)
+            {
+                if (entry.second)
+                {
+                    entry.second->destroying.store(true, AZStd::memory_order_release);
+                    if (entry.second->pipeline)
+                    {
+                        pipelines.push_back(entry.second->pipeline);
+                    }
+                }
+            }
+            WaitForOffscreenDrainLocked(lock, -1, 10000);
+            m_offscreenCaptures.clear();
+            m_offscreenViews.clear();
+            m_offscreenViewsInUse = 0;
+            // Rotate the lifetime so any late callback still holding the old shared_ptr observes invalid+new gen.
+            m_offscreenLifetime = AZStd::make_shared<OffscreenLifetime>();
+        }
+        for (auto& pipeline : pipelines)
+        {
+            if (pipeline)
+            {
+                if (AZ::RPI::Scene* scene = pipeline->GetScene())
+                {
+                    scene->RemoveRenderPipeline(pipeline->GetId());
                 }
             }
         }
-        for (std::int32_t id : ids)
-        {
-            AZStd::string ignored;
-            DestroyOffscreenView(id, ignored);
-        }
-        AZStd::scoped_lock lock(m_offscreenMutex);
-        m_offscreenCaptures.clear();
-        m_offscreenViews.clear();
     }
 
     bool NativeHost::DestroyOffscreenView(std::int32_t viewId, AZStd::string& error)
     {
         AZ::RPI::RenderPipelinePtr pipeline;
         {
-            AZStd::scoped_lock lock(m_offscreenMutex);
+            AZStd::unique_lock lock(m_offscreenMutex);
             auto it = m_offscreenViews.find(viewId);
             if (it == m_offscreenViews.end() || !it->second)
             {
                 error = "offscreen view not found";
                 return false;
             }
+            it->second->destroying.store(true, AZStd::memory_order_release);
             pipeline = it->second->pipeline;
             for (auto& entry : m_offscreenCaptures)
             {
@@ -2263,6 +2481,7 @@ namespace IsaacLabBridge::Host
                 {
                     continue;
                 }
+                capture->abandoned.store(true, AZStd::memory_order_release);
                 if (m_pendingOffscreenCaptureId == entry.first)
                 {
                     m_pendingOffscreenCaptureId = 0;
@@ -2270,11 +2489,14 @@ namespace IsaacLabBridge::Host
                 if (!capture->completed.load())
                 {
                     capture->state = OffscreenReadbackState::Failed;
-                    capture->completed.store(true);
+                    capture->completed.store(true, AZStd::memory_order_release);
                 }
             }
+            WaitForOffscreenDrainLocked(lock, viewId, 10000);
             m_offscreenViews.erase(it);
         }
+        // Pipelines are removed only after outstanding DeviceFence callbacks for this view
+        // have returned (or the wait timed out and callbacks are marked abandoned).
         if (pipeline)
         {
             if (AZ::RPI::Scene* scene = pipeline->GetScene())
@@ -2386,14 +2608,90 @@ namespace IsaacLabBridge::Host
         std::uint64_t captureId, const AZ::RPI::AttachmentReadback::ReadbackResult& result)
     {
         // Runs on Atom's "DeviceFence WaitOnCpu Thread". Copy into C++ staging only.
-        // Do not touch Python objects, the GIL, Tick, or Lab physics.
+        // Do not touch Python objects, the GIL, Tick, Lab physics, or device tensors.
         AZStd::scoped_lock lock(m_offscreenMutex);
+        const std::uint64_t tid = static_cast<std::uint64_t>(::GetCurrentThreadId());
+        const AZStd::string tname = QueryCurrentThreadName();
+        m_lastCallbackThreadId = tid;
+        m_lastCallbackThreadName = tname.empty() ? AZStd::string("DeviceFence WaitOnCpu Thread") : tname;
+
+        auto finish = [this]()
+        {
+            EndOutstandingCallbackLocked();
+        };
+
+        if (m_shuttingDown.load(AZStd::memory_order_acquire))
+        {
+            ++m_lateCallbackCount;
+            m_lastDiscardedCaptureId = captureId;
+            m_lastDiscardReason = "late callback during shutdown";
+            finish();
+            return;
+        }
+
+        if (!m_offscreenLifetime || !m_offscreenLifetime->valid.load(AZStd::memory_order_acquire))
+        {
+            ++m_lateCallbackCount;
+            m_lastDiscardedCaptureId = captureId;
+            m_lastDiscardReason = "late callback after abandon/close";
+            AZ_Printf(
+                "IsaacLabBridge",
+                "Dropping late offscreen callback capture_id=%llu after abandon/close (thread=%s tid=%llu)\n",
+                static_cast<unsigned long long>(captureId),
+                m_lastCallbackThreadName.c_str(),
+                static_cast<unsigned long long>(tid));
+            finish();
+            return;
+        }
+
         auto it = m_offscreenCaptures.find(captureId);
         if (it == m_offscreenCaptures.end() || !it->second)
         {
+            ++m_lateCallbackCount;
+            ++m_discardedCallbackCount;
+            m_lastDiscardedCaptureId = captureId;
+            m_lastDiscardReason = "unknown or already dropped capture_id";
+            AZ_Printf(
+                "IsaacLabBridge",
+                "Dropping offscreen callback for unknown capture_id=%llu (thread=%s tid=%llu)\n",
+                static_cast<unsigned long long>(captureId),
+                m_lastCallbackThreadName.c_str(),
+                static_cast<unsigned long long>(tid));
+            finish();
             return;
         }
+
         OffscreenCaptureState& capture = *it->second;
+        capture.callbackThreadId = tid;
+        capture.callbackThreadName = m_lastCallbackThreadName;
+
+        if (capture.abandoned.load(AZStd::memory_order_acquire) ||
+            (capture.lifetime && capture.lifetime.get() != m_offscreenLifetime.get()) ||
+            (capture.lifetime && capture.lifetimeGeneration != capture.lifetime->generation.load(AZStd::memory_order_acquire)))
+        {
+            DiscardCaptureLocked(capture, "late/abandoned generation mismatch");
+            finish();
+            return;
+        }
+        if (capture.completed.load(AZStd::memory_order_acquire) && capture.state != OffscreenReadbackState::Pending)
+        {
+            DiscardCaptureLocked(capture, "duplicate/late callback for already completed capture");
+            finish();
+            return;
+        }
+        if (capture.captureId != captureId)
+        {
+            DiscardCaptureLocked(capture, "capture_id mismatch");
+            finish();
+            return;
+        }
+        if (m_pendingOffscreenCaptureId != 0 && m_pendingOffscreenCaptureId != captureId)
+        {
+            DiscardCaptureLocked(capture, "out-of-order capture_id; a newer capture is pending");
+            finish();
+            return;
+        }
+
         capture.atomState = result.m_state;
         capture.imageDescriptor = result.m_imageDescriptor;
         if (result.m_state == AZ::RPI::AttachmentReadback::ReadbackState::Success && result.m_dataBuffer)
@@ -2411,6 +2709,7 @@ namespace IsaacLabBridge::Host
             m_pendingOffscreenCaptureId = 0;
         }
         capture.completed.store(true, AZStd::memory_order_release);
+        finish();
     }
 
     bool NativeHost::FillReadbackInfoLocked(const OffscreenCaptureState& capture, ReadbackInfo& info) const
@@ -2448,18 +2747,34 @@ namespace IsaacLabBridge::Host
         {
             info.readbackStateName = "Pending";
         }
-        else if (capture.state == OffscreenReadbackState::Failed && capture.atomState != AZ::RPI::AttachmentReadback::ReadbackState::Failed)
+        else if (capture.state == OffscreenReadbackState::Discarded)
+        {
+            info.readbackStateName = "Discarded";
+        }
+        else if (capture.state == OffscreenReadbackState::Failed &&
+                 capture.atomState != AZ::RPI::AttachmentReadback::ReadbackState::Failed)
         {
             if (info.readbackStateName != AZStd::string("Failed"))
             {
                 info.readbackStateName = "Failed";
             }
         }
+        info.callbackThreadId = capture.callbackThreadId;
+        info.callbackThreadName = capture.callbackThreadName;
+        info.mainThreadId = m_hostThreadId;
+        info.mainThreadName = m_hostThreadName;
+        info.discarded = capture.discarded;
+        info.discardReason = capture.discardReason;
         return true;
     }
 
     bool NativeHost::SubmitOffscreenReadback(
-        std::int32_t viewId, std::uint32_t aovs, const FramePin& pin, std::uint64_t& captureId, AZStd::string& error)
+        std::int32_t viewId,
+        std::uint32_t aovs,
+        const FramePin& pin,
+        std::uint64_t& captureId,
+        AZStd::string& error,
+        const OffscreenSubmitOverrides* overrides)
     {
         captureId = 0;
         if (!m_open)
@@ -2480,7 +2795,8 @@ namespace IsaacLabBridge::Host
             return false;
         }
 
-        OffscreenViewState* view = nullptr;
+        AZStd::shared_ptr<OffscreenViewState> view;
+        std::uint64_t newId = 0;
         {
             AZStd::scoped_lock lock(m_offscreenMutex);
             if (m_pendingOffscreenCaptureId != 0)
@@ -2494,12 +2810,41 @@ namespace IsaacLabBridge::Host
                 error = "offscreen view not found";
                 return false;
             }
-            view = it->second.get();
+            if (it->second->destroying.load(AZStd::memory_order_acquire))
+            {
+                error = "offscreen view is being destroyed";
+                return false;
+            }
+            view = it->second;
+            EnsureOffscreenLifetimeLocked();
+            newId = m_nextOffscreenCaptureId++;
+            ++m_offscreenViewsInUse;
         }
 
-        if (!ResolveLiveOffscreenSlots(*view, error))
+        struct ViewUseGuard
         {
-            return false;
+            NativeHost* host = nullptr;
+            ~ViewUseGuard()
+            {
+                if (host)
+                {
+                    AZStd::scoped_lock lock(host->m_offscreenMutex);
+                    if (host->m_offscreenViewsInUse > 0)
+                    {
+                        --host->m_offscreenViewsInUse;
+                    }
+                    host->m_offscreenCv.notify_all();
+                }
+            }
+        } viewGuard;
+        viewGuard.host = this;
+
+        if (!overrides || !overrides->hasSlotOverride)
+        {
+            if (!ResolveLiveOffscreenSlots(*view, error))
+            {
+                return false;
+            }
         }
 
         bool canCapture = false;
@@ -2511,17 +2856,35 @@ namespace IsaacLabBridge::Host
         }
 
         const OffscreenAov aov = wantColor ? OffscreenAov::Color : OffscreenAov::DepthLinear;
-        const AZStd::vector<AZStd::string>& hierarchy = wantColor ? view->colorHierarchy : view->depthHierarchy;
-        const AZStd::string& slot = wantColor ? view->colorSlot : view->depthSlot;
-        const AZStd::string& attPath = wantColor ? view->colorAttachmentPath : view->depthAttachmentPath;
+        AZStd::vector<AZStd::string> hierarchy;
+        AZStd::string slot;
+        AZStd::string attPath;
+        if (overrides && overrides->hasSlotOverride)
+        {
+            hierarchy = overrides->passHierarchy;
+            slot = overrides->slotName;
+            if (hierarchy.empty())
+            {
+                hierarchy.push_back("__invalid_slot_probe__");
+            }
+            if (slot.empty())
+            {
+                slot = "__invalid_slot__";
+            }
+        }
+        else
+        {
+            hierarchy = wantColor ? view->colorHierarchy : view->depthHierarchy;
+            slot = wantColor ? view->colorSlot : view->depthSlot;
+            attPath = wantColor ? view->colorAttachmentPath : view->depthAttachmentPath;
+        }
         if (hierarchy.empty() || slot.empty())
         {
             error = "live pass hierarchy for the requested AOV is empty";
             return false;
         }
 
-        auto capture = AZStd::make_unique<OffscreenCaptureState>();
-        const std::uint64_t newId = m_nextOffscreenCaptureId++;
+        auto capture = AZStd::make_shared<OffscreenCaptureState>();
         capture->captureId = newId;
         capture->viewId = viewId;
         capture->aov = aov;
@@ -2536,18 +2899,68 @@ namespace IsaacLabBridge::Host
         capture->slotName = slot;
         capture->attachmentPath = attPath;
         capture->state = OffscreenReadbackState::Pending;
-        OffscreenCaptureState* raw = capture.get();
-
         {
             AZStd::scoped_lock lock(m_offscreenMutex);
-            m_offscreenCaptures.emplace(newId, AZStd::move(capture));
+            if (m_pendingOffscreenCaptureId != 0)
+            {
+                error = "one offscreen readback is already pending";
+                return false;
+            }
+            if (view->destroying.load(AZStd::memory_order_acquire) ||
+                m_offscreenViews.find(viewId) == m_offscreenViews.end())
+            {
+                error = "offscreen view is being destroyed";
+                return false;
+            }
+            EnsureOffscreenLifetimeLocked();
+            capture->lifetime = m_offscreenLifetime;
+            capture->lifetimeGeneration = m_offscreenLifetime->generation.load();
+            m_offscreenCaptures.emplace(newId, capture);
             m_pendingOffscreenCaptureId = newId;
+            BeginOutstandingCallbackLocked();
         }
 
+        const AZStd::weak_ptr<OffscreenCaptureState> weakCapture(capture);
+        const AZStd::shared_ptr<OffscreenLifetime> lifetime = capture->lifetime;
+        const std::uint64_t generation = capture->lifetimeGeneration;
         AZ::RPI::AttachmentReadback::CallbackFunction callback =
-            [this, newId](const AZ::RPI::AttachmentReadback::ReadbackResult& result)
+            [this, weakCapture, lifetime, generation, newId](const AZ::RPI::AttachmentReadback::ReadbackResult& result)
         {
-            OnOffscreenAttachmentReadback(newId, result);
+            // Do not use NativeHost members without first checking the lifetime token.
+            // The singleton `this` outlives Close(), but staging/maps do not.
+            if (!lifetime || !lifetime->valid.load(AZStd::memory_order_acquire) ||
+                lifetime->generation.load(AZStd::memory_order_acquire) != generation)
+            {
+                AZStd::scoped_lock lock(this->m_offscreenMutex);
+                ++this->m_lateCallbackCount;
+                this->m_lastDiscardedCaptureId = newId;
+                this->m_lastDiscardReason = "late callback after abandon/close";
+                this->m_lastCallbackThreadId = static_cast<std::uint64_t>(::GetCurrentThreadId());
+                AZStd::string tname = QueryCurrentThreadName();
+                this->m_lastCallbackThreadName = tname.empty() ? AZStd::string("DeviceFence WaitOnCpu Thread") : tname;
+                if (!this->m_shuttingDown.load(AZStd::memory_order_acquire))
+                {
+                    AZ_Printf(
+                        "IsaacLabBridge",
+                        "Dropping late offscreen callback capture_id=%llu at lifetime gate (thread=%s tid=%llu)\n",
+                        static_cast<unsigned long long>(newId),
+                        this->m_lastCallbackThreadName.c_str(),
+                        static_cast<unsigned long long>(this->m_lastCallbackThreadId));
+                }
+                // Do not inspect `result` — Atom objects may already be tearing down.
+                this->EndOutstandingCallbackLocked();
+                return;
+            }
+            if (!weakCapture.lock())
+            {
+                AZStd::scoped_lock lock(this->m_offscreenMutex);
+                ++this->m_lateCallbackCount;
+                this->m_lastDiscardedCaptureId = newId;
+                this->m_lastDiscardReason = "late callback after capture state released";
+                this->EndOutstandingCallbackLocked();
+                return;
+            }
+            this->OnOffscreenAttachmentReadback(newId, result);
         };
 
         AZ::Render::FrameCaptureOutcome outcome = AZ::Failure(AZ::Render::FrameCaptureError{});
@@ -2568,12 +2981,19 @@ namespace IsaacLabBridge::Host
             if (auto it = m_offscreenCaptures.find(newId); it != m_offscreenCaptures.end() && it->second)
             {
                 it->second->state = OffscreenReadbackState::Failed;
-                it->second->completed.store(true);
+                it->second->completed.store(true, AZStd::memory_order_release);
             }
+            EndOutstandingCallbackLocked();
             error = "CapturePassAttachmentWithCallback failed: " + outcome.GetError().m_errorMessage;
             return false;
         }
-        raw->atomCaptureId = outcome.GetValue();
+        {
+            AZStd::scoped_lock lock(m_offscreenMutex);
+            if (auto it = m_offscreenCaptures.find(newId); it != m_offscreenCaptures.end() && it->second)
+            {
+                it->second->atomCaptureId = outcome.GetValue();
+            }
+        }
         captureId = newId;
         return true;
     }
@@ -2582,13 +3002,9 @@ namespace IsaacLabBridge::Host
         std::uint64_t captureId,
         OffscreenReadbackState& state,
         ReadbackInfo& info,
-        const void*& data,
-        size_t& bytes,
         AZStd::string& error)
     {
-        // Must never pump Tick.
-        data = nullptr;
-        bytes = 0;
+        // Must never pump Tick and must never expose a pointer into staging.
         state = OffscreenReadbackState::Idle;
         if (!m_open)
         {
@@ -2605,14 +3021,6 @@ namespace IsaacLabBridge::Host
         const OffscreenCaptureState& capture = *it->second;
         FillReadbackInfoLocked(capture, info);
         state = capture.state;
-        if (state == OffscreenReadbackState::Success)
-        {
-            if (!capture.staging.empty())
-            {
-                data = capture.staging.data();
-                bytes = capture.staging.size();
-            }
-        }
         return true;
     }
 
@@ -2624,11 +3032,6 @@ namespace IsaacLabBridge::Host
             error = "native host is not open";
             return false;
         }
-        if (!dst)
-        {
-            error = "destination buffer is null";
-            return false;
-        }
         AZStd::scoped_lock lock(m_offscreenMutex);
         auto it = m_offscreenCaptures.find(captureId);
         if (it == m_offscreenCaptures.end() || !it->second)
@@ -2638,11 +3041,23 @@ namespace IsaacLabBridge::Host
         }
         const OffscreenCaptureState& capture = *it->second;
         FillReadbackInfoLocked(capture, info);
+        if (capture.discarded || capture.state == OffscreenReadbackState::Discarded)
+        {
+            error = AZStd::string::format(
+                "offscreen readback was discarded (reason=%s)",
+                capture.discardReason.c_str());
+            return false;
+        }
         if (capture.state != OffscreenReadbackState::Success)
         {
             error = AZStd::string::format(
                 "offscreen readback is not Success (state=%s)",
                 info.readbackStateName.c_str());
+            return false;
+        }
+        if (dst == nullptr)
+        {
+            error = "destination buffer is null";
             return false;
         }
         if (dstBytes < capture.staging.size())
@@ -2659,6 +3074,116 @@ namespace IsaacLabBridge::Host
         return true;
     }
 
+    bool NativeHost::GetHostThreadInfo(HostThreadInfo& info, AZStd::string& error) const
+    {
+        (void)error;
+        AZStd::scoped_lock lock(m_offscreenMutex);
+        info = {};
+        info.mainThreadId = m_hostThreadId;
+        info.mainThreadName = m_hostThreadName;
+        info.lastCallbackThreadId = m_lastCallbackThreadId;
+        info.lastCallbackThreadName = m_lastCallbackThreadName;
+        info.nextCaptureId = m_nextOffscreenCaptureId;
+        info.pendingCaptureId = m_pendingOffscreenCaptureId;
+        info.lastDiscardedCaptureId = m_lastDiscardedCaptureId;
+        info.lastDiscardReason = m_lastDiscardReason;
+        info.discardedCallbackCount = m_discardedCallbackCount;
+        info.lateCallbackCount = m_lateCallbackCount;
+        info.outstandingCallbacks = m_outstandingOffscreenCallbacks;
+        return true;
+    }
+
+    bool NativeHost::DebugInjectOffscreenReadback(
+        std::uint64_t captureId,
+        const FramePin& pin,
+        OffscreenReadbackState state,
+        const void* data,
+        size_t bytes,
+        AZStd::string& error)
+    {
+        // Runs on the caller thread. Uses the same validation as the DeviceFence callback
+        // so a stale capture_id / frame_id cannot overwrite the current pending capture.
+        (void)error;
+        AZStd::scoped_lock lock(m_offscreenMutex);
+        const std::uint64_t tid = static_cast<std::uint64_t>(::GetCurrentThreadId());
+        m_lastCallbackThreadId = tid;
+        AZStd::string tname = QueryCurrentThreadName();
+        if (!tname.empty())
+        {
+            m_lastCallbackThreadName = tname;
+        }
+
+        if (m_pendingOffscreenCaptureId != 0 && m_pendingOffscreenCaptureId != captureId)
+        {
+            auto pendingIt = m_offscreenCaptures.find(m_pendingOffscreenCaptureId);
+            if (pendingIt != m_offscreenCaptures.end() && pendingIt->second)
+            {
+                // Leave the pending capture untouched.
+                (void)pendingIt;
+            }
+            m_lastDiscardedCaptureId = captureId;
+            m_lastDiscardReason = "injected out-of-order capture_id; a newer capture is pending";
+            ++m_discardedCallbackCount;
+            ++m_lateCallbackCount;
+            AZ_Printf(
+                "IsaacLabBridge",
+                "Discarding injected out-of-order capture_id=%llu (pending=%llu)\n",
+                static_cast<unsigned long long>(captureId),
+                static_cast<unsigned long long>(m_pendingOffscreenCaptureId));
+            return true;
+        }
+
+        auto it = m_offscreenCaptures.find(captureId);
+        if (it == m_offscreenCaptures.end() || !it->second)
+        {
+            m_lastDiscardedCaptureId = captureId;
+            m_lastDiscardReason = "injected unknown capture_id";
+            ++m_discardedCallbackCount;
+            ++m_lateCallbackCount;
+            AZ_Printf(
+                "IsaacLabBridge",
+                "Discarding injected unknown capture_id=%llu\n",
+                static_cast<unsigned long long>(captureId));
+            return true;
+        }
+
+        OffscreenCaptureState& capture = *it->second;
+        if (pin.captureId != 0 && pin.captureId != capture.captureId)
+        {
+            DiscardCaptureLocked(capture, "injected capture_id does not match stored pin");
+            return true;
+        }
+        if (pin.frameId >= 0 && capture.pin.frameId >= 0 && pin.frameId != capture.pin.frameId)
+        {
+            DiscardCaptureLocked(capture, "injected frame_id does not match stored pin");
+            return true;
+        }
+        if (capture.abandoned.load() || capture.discarded)
+        {
+            DiscardCaptureLocked(capture, "injected callback for abandoned capture");
+            return true;
+        }
+
+        // Matching inject: only used if a test deliberately delivers a consistent pin.
+        if (state == OffscreenReadbackState::Success && data != nullptr && bytes > 0)
+        {
+            const auto* bytesPtr = static_cast<const std::uint8_t*>(data);
+            capture.staging.assign(bytesPtr, bytesPtr + bytes);
+            capture.state = OffscreenReadbackState::Success;
+        }
+        else if (state == OffscreenReadbackState::Failed || state == OffscreenReadbackState::Discarded)
+        {
+            capture.staging.clear();
+            capture.state = state;
+        }
+        capture.completed.store(true, AZStd::memory_order_release);
+        if (m_pendingOffscreenCaptureId == captureId)
+        {
+            m_pendingOffscreenCaptureId = 0;
+        }
+        return true;
+    }
+
     void NativeHost::Close()
     {
         Shutdown();
@@ -2666,7 +3191,33 @@ namespace IsaacLabBridge::Host
 
     void NativeHost::Shutdown()
     {
+        // Wait for DeviceFence callbacks before tearing down pipelines / ISystem.
+        // N02 historical resource-release assertion gap remains OPEN; this only
+        // closes the R01 pending-callback UAF / staging-lifetime hole.
+        TraceShutdown("Shutdown enter");
+        if (m_open && s_app && s_system &&
+            m_hostThreadId != 0 &&
+            static_cast<std::uint64_t>(::GetCurrentThreadId()) == m_hostThreadId)
+        {
+            for (int i = 0; i < 30; ++i)
+            {
+                std::uint32_t outstanding = 0;
+                {
+                    AZStd::scoped_lock lock(m_offscreenMutex);
+                    outstanding = m_outstandingOffscreenCallbacks;
+                }
+                if (outstanding == 0)
+                {
+                    break;
+                }
+                AZStd::string ignored;
+                Tick(ignored);
+            }
+        }
+        TraceShutdown("Shutdown after pre-flush");
+        m_shuttingDown.store(true, AZStd::memory_order_release);
         DestroyAllOffscreenViews();
+        TraceShutdown("Shutdown after DestroyAllOffscreenViews");
         AZ::Render::FrameCaptureNotificationBus::Handler::BusDisconnect();
         if (m_captureState == "pending")
         {
@@ -2686,24 +3237,33 @@ namespace IsaacLabBridge::Host
         m_assignedGeneration.store(0);
 
         // Match Launcher.cpp: Release ISystem, Stop the application, then unload CrySystem.
+        // Give any DeviceFence thread that already passed outstanding==0 a moment to
+        // observe m_shuttingDown / the invalidated lifetime before ISystem is released.
+        TraceShutdown("Shutdown before settle sleep");
+        ::Sleep(50);
+        TraceShutdown("Shutdown before ISystem::Release");
         if (s_system)
         {
             s_system->Release();
             s_system = nullptr;
         }
+        TraceShutdown("Shutdown after ISystem::Release");
 #if !defined(SYS_ENV_AS_STRUCT)
         gEnv = nullptr;
 #endif
+        TraceShutdown("Shutdown before GameApplication::Stop");
         if (s_app)
         {
             s_app->Stop();
             s_app.reset();
         }
+        TraceShutdown("Shutdown after GameApplication::Stop");
         s_crySystemLib.reset();
         m_open = false;
         m_levelRequested = false;
         m_tickCount = 0;
         m_cacheRoot.clear();
+        TraceShutdown("Shutdown exit");
     }
 
     bool NativeHost::IsOpen() const
