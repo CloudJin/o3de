@@ -199,6 +199,174 @@ namespace
             "entity_update_ns", static_cast<unsigned long long>(receipt.entityUpdateNs),
             "engine_tick_ns", static_cast<unsigned long long>(receipt.engineTickNs));
     }
+
+    bool ParseUInt64(PyObject* obj, std::uint64_t& out)
+    {
+        if (obj == nullptr || obj == Py_None)
+        {
+            return true;
+        }
+        const unsigned long long value = PyLong_AsUnsignedLongLong(obj);
+        if (PyErr_Occurred())
+        {
+            return false;
+        }
+        out = static_cast<std::uint64_t>(value);
+        return true;
+    }
+
+    bool ParseInt64(PyObject* obj, std::int64_t& out)
+    {
+        if (obj == nullptr || obj == Py_None)
+        {
+            return true;
+        }
+        const long long value = PyLong_AsLongLong(obj);
+        if (PyErr_Occurred())
+        {
+            return false;
+        }
+        out = static_cast<std::int64_t>(value);
+        return true;
+    }
+
+    bool ParseFramePin(PyObject* obj, IsaacLabBridge::Host::NativeHost::FramePin& pin)
+    {
+        if (obj == nullptr || obj == Py_None)
+        {
+            return true;
+        }
+        if (!PyDict_Check(obj))
+        {
+            PyErr_SetString(PyExc_TypeError, "pin must be a dict or None");
+            return false;
+        }
+        auto get = [&](const char* key) -> PyObject* {
+            PyObject* item = PyDict_GetItemString(obj, key);
+            return item;
+        };
+        if (!ParseUInt64(get("session"), pin.session) ||
+            !ParseUInt64(get("reset_epoch"), pin.resetEpoch) ||
+            !ParseUInt64(get("camera_config_version"), pin.cameraConfigVersion) ||
+            !ParseUInt64(get("capture_id"), pin.captureId) ||
+            !ParseUInt64(get("physics_step_count"), pin.physicsStepCount) ||
+            !ParseInt64(get("frame_id"), pin.frameId))
+        {
+            return false;
+        }
+        if (PyObject* gen = get("scene_generation"))
+        {
+            if (gen != Py_None)
+            {
+                const unsigned long value = PyLong_AsUnsignedLong(gen);
+                if (PyErr_Occurred())
+                {
+                    return false;
+                }
+                pin.sceneGeneration = static_cast<std::uint32_t>(value);
+            }
+        }
+        if (PyObject* sim = get("sim_time"))
+        {
+            if (sim != Py_None)
+            {
+                const double value = PyFloat_AsDouble(sim);
+                if (PyErr_Occurred())
+                {
+                    return false;
+                }
+                pin.simTime = value;
+            }
+        }
+        return true;
+    }
+
+    PyObject* PinToDict(const IsaacLabBridge::Host::NativeHost::FramePin& pin)
+    {
+        return Py_BuildValue(
+            "{s:K,s:I,s:K,s:K,s:K,s:L,s:d,s:K}",
+            "session", static_cast<unsigned long long>(pin.session),
+            "scene_generation", pin.sceneGeneration,
+            "reset_epoch", static_cast<unsigned long long>(pin.resetEpoch),
+            "camera_config_version", static_cast<unsigned long long>(pin.cameraConfigVersion),
+            "capture_id", static_cast<unsigned long long>(pin.captureId),
+            "frame_id", pin.frameId,
+            "sim_time", pin.simTime,
+            "physics_step_count", static_cast<unsigned long long>(pin.physicsStepCount));
+    }
+
+    PyObject* HierarchyToList(const AZStd::vector<AZStd::string>& hierarchy)
+    {
+        PyObject* list = PyList_New(static_cast<Py_ssize_t>(hierarchy.size()));
+        if (list == nullptr)
+        {
+            return nullptr;
+        }
+        for (size_t i = 0; i < hierarchy.size(); ++i)
+        {
+            PyObject* item = PyUnicode_FromStringAndSize(hierarchy[i].data(), static_cast<Py_ssize_t>(hierarchy[i].size()));
+            if (item == nullptr)
+            {
+                Py_DECREF(list);
+                return nullptr;
+            }
+            PyList_SET_ITEM(list, static_cast<Py_ssize_t>(i), item);
+        }
+        return list;
+    }
+
+    PyObject* ReadbackInfoToDict(
+        const IsaacLabBridge::Host::NativeHost::ReadbackInfo& info, const void* data, size_t bytes, bool includeView)
+    {
+        PyObject* pin = PinToDict(info.pin);
+        if (pin == nullptr)
+        {
+            return nullptr;
+        }
+        PyObject* hierarchy = HierarchyToList(info.passHierarchy);
+        if (hierarchy == nullptr)
+        {
+            Py_DECREF(pin);
+            return nullptr;
+        }
+        PyObject* buffer = nullptr;
+        if (includeView && data != nullptr && bytes > 0)
+        {
+            buffer = PyMemoryView_FromMemory(
+                const_cast<char*>(static_cast<const char*>(data)),
+                static_cast<Py_ssize_t>(bytes),
+                PyBUF_READ);
+            if (buffer == nullptr)
+            {
+                Py_DECREF(pin);
+                Py_DECREF(hierarchy);
+                return nullptr;
+            }
+        }
+        else
+        {
+            Py_INCREF(Py_None);
+            buffer = Py_None;
+        }
+        PyObject* dict = Py_BuildValue(
+            "{s:N,s:I,s:I,s:I,s:I,s:I,s:s,s:I,s:s,s:N,s:s,s:s,s:K,s:N}",
+            "pin", pin,
+            "width", info.width,
+            "height", info.height,
+            "bytes_per_row", info.bytesPerRow,
+            "channels", info.channels,
+            "sample_count", info.sampleCount,
+            "format", info.formatName.c_str(),
+            "aov", static_cast<unsigned>(info.aov),
+            "readback_state", info.readbackStateName.c_str(),
+            "pass_hierarchy", hierarchy,
+            "slot_name", info.slotName.c_str(),
+            "attachment_path", info.attachmentPath.c_str(),
+            "byte_count", static_cast<unsigned long long>(info.byteCount),
+            "buffer", buffer);
+        return dict;
+    }
+
 }
 
 extern "C"
@@ -385,6 +553,126 @@ extern "C"
         return PyUnicode_FromStringAndSize(result.c_str(), static_cast<Py_ssize_t>(result.size()));
     }
 
+    static PyObject* NativeCreateOffscreenView(PyObject*, PyObject* args, PyObject* kwargs)
+    {
+        static const char* kwlist[] = { "view_id", "width", "height", "pipeline_template", nullptr };
+        int viewId = 0;
+        int width = 0;
+        int height = 0;
+        const char* pipelineTemplate = "MainPipelineRenderToTexture";
+        if (!PyArg_ParseTupleAndKeywords(
+                args, kwargs, "iii|s:create_offscreen_view", const_cast<char**>(kwlist),
+                &viewId, &width, &height, &pipelineTemplate))
+        {
+            return nullptr;
+        }
+        IsaacLabBridge::Host::NativeHost::OffscreenDesc desc;
+        desc.width = width;
+        desc.height = height;
+        if (pipelineTemplate && pipelineTemplate[0] != '\0')
+        {
+            desc.pipelineTemplate = pipelineTemplate;
+        }
+        AZStd::string error;
+        if (!IsaacLabBridge::Host::NativeHost::Instance().CreateOffscreenView(viewId, desc, error))
+        {
+            return RaiseRuntime(error);
+        }
+        Py_RETURN_NONE;
+    }
+
+    static PyObject* NativeDestroyOffscreenView(PyObject*, PyObject* args)
+    {
+        int viewId = 0;
+        if (!PyArg_ParseTuple(args, "i:destroy_offscreen_view", &viewId))
+        {
+            return nullptr;
+        }
+        AZStd::string error;
+        if (!IsaacLabBridge::Host::NativeHost::Instance().DestroyOffscreenView(viewId, error))
+        {
+            return RaiseRuntime(error);
+        }
+        Py_RETURN_NONE;
+    }
+
+    static PyObject* NativeSubmitOffscreenReadback(PyObject*, PyObject* args, PyObject* kwargs)
+    {
+        static const char* kwlist[] = { "view_id", "aovs", "pin", nullptr };
+        int viewId = 0;
+        unsigned aovs = 0;
+        PyObject* pinObj = Py_None;
+        if (!PyArg_ParseTupleAndKeywords(
+                args, kwargs, "iI|O:submit_offscreen_readback", const_cast<char**>(kwlist),
+                &viewId, &aovs, &pinObj))
+        {
+            return nullptr;
+        }
+        IsaacLabBridge::Host::NativeHost::FramePin pin;
+        if (!ParseFramePin(pinObj, pin))
+        {
+            return nullptr;
+        }
+        std::uint64_t captureId = 0;
+        AZStd::string error;
+        if (!IsaacLabBridge::Host::NativeHost::Instance().SubmitOffscreenReadback(viewId, aovs, pin, captureId, error))
+        {
+            return RaiseRuntime(error);
+        }
+        return PyLong_FromUnsignedLongLong(static_cast<unsigned long long>(captureId));
+    }
+
+    static PyObject* NativePollOffscreenReadback(PyObject*, PyObject* args)
+    {
+        unsigned long long captureId = 0;
+        if (!PyArg_ParseTuple(args, "K:poll_offscreen_readback", &captureId))
+        {
+            return nullptr;
+        }
+        IsaacLabBridge::Host::NativeHost::OffscreenReadbackState state =
+            IsaacLabBridge::Host::NativeHost::OffscreenReadbackState::Idle;
+        IsaacLabBridge::Host::NativeHost::ReadbackInfo info;
+        const void* data = nullptr;
+        size_t bytes = 0;
+        AZStd::string error;
+        if (!IsaacLabBridge::Host::NativeHost::Instance().PollOffscreenReadback(
+                static_cast<std::uint64_t>(captureId), state, info, data, bytes, error))
+        {
+            return RaiseRuntime(error);
+        }
+        if (state == IsaacLabBridge::Host::NativeHost::OffscreenReadbackState::Pending)
+        {
+            Py_RETURN_NONE;
+        }
+        return ReadbackInfoToDict(info, data, bytes, state == IsaacLabBridge::Host::NativeHost::OffscreenReadbackState::Success);
+    }
+
+    static PyObject* NativeCopyOffscreenReadback(PyObject*, PyObject* args)
+    {
+        unsigned long long captureId = 0;
+        PyObject* dstObj = nullptr;
+        if (!PyArg_ParseTuple(args, "KO:copy_offscreen_readback", &captureId, &dstObj))
+        {
+            return nullptr;
+        }
+        Py_buffer view{};
+        if (PyObject_GetBuffer(dstObj, &view, PyBUF_SIMPLE | PyBUF_WRITABLE) != 0)
+        {
+            return nullptr;
+        }
+        IsaacLabBridge::Host::NativeHost::ReadbackInfo info;
+        AZStd::string error;
+        const bool ok = IsaacLabBridge::Host::NativeHost::Instance().CopyOffscreenReadback(
+            static_cast<std::uint64_t>(captureId), view.buf, static_cast<size_t>(view.len), info, error);
+        PyBuffer_Release(&view);
+        if (!ok)
+        {
+            return RaiseRuntime(error);
+        }
+        return ReadbackInfoToDict(info, nullptr, 0, false);
+    }
+
+
     static PyObject* NativeRemoteConsole(PyObject*, PyObject* args)
     {
         int disable = 0;
@@ -542,6 +830,16 @@ extern "C"
         { "frame_capture_status", NativeFrameCaptureStatus, METH_NOARGS, "Return asynchronous Atom readback receipt JSON; this is not compositor-present proof." },
         { "runtime_metadata", NativeRuntimeMetadata, METH_NOARGS, "Read current viewport camera, VSync and RHI; never changes settings or enables GPU queries. Returns JSON." },
         { "dump_live_pass_tree", NativeDumpLivePassTree, METH_NOARGS, "R00 read-only dump of the live Atom Pass tree, attachment descriptors, size sources and clear values after at least one Tick. Returns JSON. Does not capture frames." },
+        { "create_offscreen_view", reinterpret_cast<PyCFunction>(NativeCreateOffscreenView), METH_VARARGS | METH_KEYWORDS,
+          "Create an offscreen MainPipelineRenderToTexture view on the existing singleton NativeHost. Does not start a second Host." },
+        { "destroy_offscreen_view", NativeDestroyOffscreenView, METH_VARARGS,
+          "Destroy an offscreen RTT view created by create_offscreen_view." },
+        { "submit_offscreen_readback", reinterpret_cast<PyCFunction>(NativeSubmitOffscreenReadback), METH_VARARGS | METH_KEYWORDS,
+          "Submit CapturePassAttachmentWithCallback for exactly one AOV (Color=1 or DepthLinear=2). Returns capture_id. Does not pump tick()." },
+        { "poll_offscreen_readback", NativePollOffscreenReadback, METH_VARARGS,
+          "Poll a submitted offscreen readback without pumping tick(). Returns None if pending, or a dict with pin/descriptor/memoryview once complete." },
+        { "copy_offscreen_readback", NativeCopyOffscreenReadback, METH_VARARGS,
+          "Copy a successful offscreen staging buffer into a writable destination buffer. Returns descriptor dict. Does not pump tick()." },
         { "remote_console", NativeRemoteConsole, METH_VARARGS, "Inspect actual host RemoteConsole; optional True disables its host-local CVar. Returns JSON." },
         { "tick_count", NativeTickCount, METH_NOARGS, "Return the number of successful tick() calls in this session." },
         { "level_requested", NativeLevelRequested, METH_NOARGS, "Return True if LoadLevel isaaclabempty was issued." },
@@ -561,6 +859,13 @@ extern "C"
 
     PyMODINIT_FUNC PyInit_isaaclab_o3de_native()
     {
-        return PyModule_Create(&g_module);
+        PyObject* module = PyModule_Create(&g_module);
+        if (module == nullptr)
+        {
+            return nullptr;
+        }
+        PyModule_AddIntConstant(module, "OFFSCREEN_AOV_COLOR", 1);
+        PyModule_AddIntConstant(module, "OFFSCREEN_AOV_DEPTH_LINEAR", 2);
+        return module;
     }
 }

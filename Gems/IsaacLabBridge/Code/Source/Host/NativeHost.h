@@ -8,10 +8,14 @@
 #pragma once
 
 #include <Atom/Feature/Utils/FrameCaptureBus.h>
+#include <Atom/RHI.Reflect/Format.h>
+#include <Atom/RPI.Public/Pass/AttachmentReadback.h>
 #include <AzCore/Component/EntityId.h>
 #include <AzCore/std/containers/unordered_map.h>
 #include <AzCore/std/containers/vector.h>
 #include <AzCore/std/parallel/atomic.h>
+#include <AzCore/std/parallel/mutex.h>
+#include <AzCore/std/smart_ptr/unique_ptr.h>
 #include <AzCore/std/string/string.h>
 #include <AzFramework/Spawnable/RootSpawnableInterface.h>
 
@@ -58,6 +62,58 @@ namespace IsaacLabBridge::Host
             std::uint64_t engineTickNs = 0;
         };
 
+        enum class OffscreenAov : std::uint32_t
+        {
+            Color = 1u,
+            DepthLinear = 2u
+        };
+
+        struct FramePin
+        {
+            std::uint64_t session = 0;
+            std::uint32_t sceneGeneration = 0;
+            std::uint64_t resetEpoch = 0;
+            std::uint64_t cameraConfigVersion = 0;
+            std::uint64_t captureId = 0;
+            std::int64_t frameId = -1;
+            double simTime = 0.0;
+            std::uint64_t physicsStepCount = 0;
+        };
+
+        struct OffscreenDesc
+        {
+            std::int32_t width = 0;
+            std::int32_t height = 0;
+            AZStd::string pipelineTemplate{ "MainPipelineRenderToTexture" };
+        };
+
+        enum class OffscreenReadbackState : std::uint32_t
+        {
+            Idle = 0,
+            Pending,
+            Success,
+            Failed
+        };
+
+        struct ReadbackInfo
+        {
+            FramePin pin;
+            std::uint32_t width = 0;
+            std::uint32_t height = 0;
+            std::uint32_t bytesPerRow = 0;
+            std::uint32_t channels = 0;
+            std::uint32_t sampleCount = 0;
+            AZ::RHI::Format format = AZ::RHI::Format::Unknown;
+            OffscreenAov aov = OffscreenAov::Color;
+            OffscreenReadbackState state = OffscreenReadbackState::Idle;
+            AZStd::string formatName;
+            AZStd::string readbackStateName;
+            AZStd::vector<AZStd::string> passHierarchy;
+            AZStd::string slotName;
+            AZStd::string attachmentPath;
+            size_t byteCount = 0;
+        };
+
         static constexpr float QuatNormTolerance = 1.0e-4f;
         static constexpr unsigned ReadyTickLimit = 300;
 
@@ -85,6 +141,7 @@ namespace IsaacLabBridge::Host
 
         //! Read back only this host's swapchain into a new basename under explicit logPath.
         //! Completion is delivered by Atom on SystemTick; native ticks do not step the Lab solver.
+        //! This file API is not an observation path and must not be used as one.
         bool RequestFrameCapture(const AZStd::string& fileName, AZStd::string& result, AZStd::string& error);
         bool GetFrameCaptureStatus(AZStd::string& result, AZStd::string& error) const;
         void OnFrameCaptureFinished(AZ::Render::FrameCaptureResult result, const AZStd::string& info) override;
@@ -102,6 +159,31 @@ namespace IsaacLabBridge::Host
         //! Does not create views, change pipeline bindings, invoke request_frame_capture, or start a
         //! second Host. Freeze conclusions from the live dump are recorded in NativeHost.cpp.
         bool DumpLivePassTree(AZStd::string& result, AZStd::string& error) const;
+
+        //! R01 / PTC-28: add a non-swapchain MainPipelineRenderToTexture pipeline to the existing
+        //! scene on this singleton Host. Does not start a second Atom Host. The live pass tree must
+        //! be dumped after Tick() — do not treat the R00 window 1920x1080 path as the RTT contract.
+        bool CreateOffscreenView(std::int32_t viewId, const OffscreenDesc& desc, AZStd::string& error);
+        bool DestroyOffscreenView(std::int32_t viewId, AZStd::string& error);
+
+        //! Submit CapturePassAttachmentWithCallback for exactly one AOV. Does not pump Tick.
+        //! Conflicts with a pending file capture or another pending offscreen readback.
+        bool SubmitOffscreenReadback(
+            std::int32_t viewId, std::uint32_t aovs, const FramePin& pin, std::uint64_t& captureId, AZStd::string& error);
+
+        //! Inspect a submitted capture. Never pumps Tick. Returns true with state=Pending while the
+        //! C++ staging copy has not completed; Success/Failed once the callback has finished.
+        bool PollOffscreenReadback(
+            std::uint64_t captureId,
+            OffscreenReadbackState& state,
+            ReadbackInfo& info,
+            const void*& data,
+            size_t& bytes,
+            AZStd::string& error);
+
+        //! Copy CPU staging into a caller-owned contiguous buffer on the calling thread.
+        bool CopyOffscreenReadback(
+            std::uint64_t captureId, void* dst, size_t dstBytes, ReadbackInfo& info, AZStd::string& error);
 
         bool UpdateTransforms(
             std::int64_t frameId,
@@ -144,6 +226,14 @@ namespace IsaacLabBridge::Host
         bool WaitForFinalGenerationReady(AZStd::string& error);
         bool EnsureBoundGenerationReady(AZStd::string& error) const;
         bool ApplyPendingTransforms(AZStd::string& error);
+
+        struct OffscreenViewState;
+        struct OffscreenCaptureState;
+
+        void DestroyAllOffscreenViews();
+        bool ResolveLiveOffscreenSlots(OffscreenViewState& view, AZStd::string& error) const;
+        void OnOffscreenAttachmentReadback(std::uint64_t captureId, const AZ::RPI::AttachmentReadback::ReadbackResult& result);
+        bool FillReadbackInfoLocked(const OffscreenCaptureState& capture, ReadbackInfo& info) const;
 
         bool m_open = false;
         bool m_levelRequested = false;
@@ -191,5 +281,11 @@ namespace IsaacLabBridge::Host
         unsigned m_captureCompletionTick = 0;
         std::int64_t m_captureRequestQpc = 0;
         std::int64_t m_captureCompletionQpc = 0;
+
+        AZStd::unordered_map<std::int32_t, AZStd::unique_ptr<OffscreenViewState>> m_offscreenViews;
+        AZStd::unordered_map<std::uint64_t, AZStd::unique_ptr<OffscreenCaptureState>> m_offscreenCaptures;
+        mutable AZStd::mutex m_offscreenMutex;
+        std::uint64_t m_nextOffscreenCaptureId = 1;
+        std::uint64_t m_pendingOffscreenCaptureId = 0;
     };
 }

@@ -62,6 +62,11 @@
 #include <Atom/RHI.Reflect/Format.h>
 #include <Atom/RPI.Public/ViewportContextBus.h>
 #include <Atom/Bootstrap/DefaultWindowBus.h>
+#include <Atom/RPI.Public/View.h>
+#include <Atom/RPI.Public/RPISystemInterface.h>
+#include <Atom/RPI.Reflect/System/RenderPipelineDescriptor.h>
+#include <Atom/RPI.Public/Pass/Pass.h>
+#include <AzCore/std/parallel/lock.h>
 
 #include <ISystem.h>
 #include <IConsole.h>
@@ -154,6 +159,45 @@ namespace IsaacLabBridge::Host
             return std::isfinite(v[0]) && std::isfinite(v[1]) && std::isfinite(v[2]) && std::isfinite(v[3]);
         }
     }
+
+
+    struct NativeHost::OffscreenViewState
+    {
+        std::int32_t viewId = 0;
+        std::int32_t width = 0;
+        std::int32_t height = 0;
+        AZStd::string pipelineTemplate;
+        AZStd::string pipelineName;
+        AZ::RPI::RenderPipelinePtr pipeline;
+        AZ::RPI::ViewPtr view;
+        AZStd::vector<AZStd::string> colorHierarchy;
+        AZStd::string colorSlot;
+        AZStd::string colorAttachmentPath;
+        AZ::RHI::Format colorFormat = AZ::RHI::Format::Unknown;
+        std::uint32_t colorSampleCount = 0;
+        AZStd::vector<AZStd::string> depthHierarchy;
+        AZStd::string depthSlot;
+        AZStd::string depthAttachmentPath;
+        AZ::RHI::Format depthFormat = AZ::RHI::Format::Unknown;
+        std::uint32_t depthSampleCount = 0;
+    };
+
+    struct NativeHost::OffscreenCaptureState
+    {
+        std::uint64_t captureId = 0;
+        std::int32_t viewId = 0;
+        NativeHost::OffscreenAov aov = NativeHost::OffscreenAov::Color;
+        NativeHost::FramePin pin;
+        NativeHost::OffscreenReadbackState state = NativeHost::OffscreenReadbackState::Pending;
+        AZ::RPI::AttachmentReadback::ReadbackState atomState = AZ::RPI::AttachmentReadback::ReadbackState::Idle;
+        AZ::RHI::ImageDescriptor imageDescriptor{};
+        AZStd::vector<std::uint8_t> staging;
+        AZStd::vector<AZStd::string> passHierarchy;
+        AZStd::string slotName;
+        AZStd::string attachmentPath;
+        AZStd::atomic<bool> completed{ false };
+        AZ::Render::FrameCaptureId atomCaptureId = AZ::Render::InvalidFrameCaptureId;
+    };
 
     NativeHost& NativeHost::Instance()
     {
@@ -1136,6 +1180,11 @@ namespace IsaacLabBridge::Host
             error = "one capture is already pending";
             return false;
         }
+        if (m_pendingOffscreenCaptureId != 0)
+        {
+            error = "one offscreen readback is already pending";
+            return false;
+        }
         if (m_captureDirectory.empty() || fileName.size() < 5 || fileName.size() > 80 ||
             (fileName.substr(fileName.size() - 4) != ".ppm" && fileName.substr(fileName.size() - 4) != ".dds") ||
             fileName.find_first_not_of("abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789_-.") != AZStd::string::npos)
@@ -1644,6 +1693,47 @@ namespace IsaacLabBridge::Host
     // A.3 PipelineOutput typeness is R8G8B8A8_UNORM (not R8G8B8A8_UNORM_SRGB). Upstream
     //   lighting is R16G16B16A16_FLOAT before DisplayMapper. sRGB vs linear encoding,
     //   alpha meaning, and premultiply remain unverified without pixel evidence (R01/R06).
+    //
+    // R01 / PTC-28 live offscreen RTT freeze from the 2026-11-26 17:46:56-17:46:58
+    // Asia/Shanghai author-side probe (isaaclabempty, exclusive Create, 60 startup
+    // ticks then create_offscreen_view(1, 320, 240); the RTT attachments compiled
+    // after one additional Tick). Values come from DumpLivePassTree of the live
+    // offscreen pipeline and from CapturePassAttachmentWithCallback
+    // m_imageDescriptor / C++ staging. Do not hard-code process-local names.
+    //
+    // After create_offscreen_view the scene has two pipelines:
+    //   - the existing window SwapChainPass (this run: id MainPipeline_-10,
+    //     1920x1080 WindowContextAttachment_*). Still not an RTT contract.
+    //   - a new RenderToTexturePass, descriptor Name/RootPassTemplate=
+    //     MainPipelineRenderToTexture, live id IsaacLabOffscreen_1 in this run,
+    //     pipeline_window_handle=0.
+    //
+    // Color (capture this Output, not MSAA HDR intermediates):
+    //   passHierarchy = ["Root", "<live offscreen pipeline name>"]
+    //   slotName = "Output"
+    //   descriptor: 320x240, R8G8B8A8_UNORM, sampleCount=1
+    //   att_name=RenderTarget
+    //   att_path=Root.<live offscreen pipeline name>.RenderTarget
+    //   size_source_kind=local_descriptor (RenderToTexturePass OutputWidth/Height),
+    //   not the window swapchain.
+    //
+    // DepthLinear:
+    //   passHierarchy = ["Root", "<live offscreen pipeline name>", "Pipeline", "DepthPrePass"]
+    //   slotName = "DepthLinear"
+    //   descriptor: 320x240, R32_FLOAT, sampleCount=1
+    //   att_path=Root.<live name>.Pipeline.DepthPrePass.DepthToLinearDepthPass.LinearDepth
+    //   size source is the resolve-after depth
+    //   (MSAAResolveDepthPass.ResolvedDepthOutput).
+    //
+    // Readback (callback copies into C++ staging; poll/copy on the calling thread
+    // never pump Tick):
+    //   Color: ReadbackState::Success, 307200 bytes, not all-zero
+    //     (this run: unique_rgb=29672, nonzero_pixels=76790,
+    //     channel means ~110.58/95.94/79.66/253.22).
+    //   DepthLinear: ReadbackState::Success, 307200 bytes, all finite, uniform 1024.0
+    //     (likely far-plane/sky of isaaclabempty; not all-zero; geometry is R02).
+    //   A.19: window minimized (IsIconic=true) still Success at 320x240, not
+    //     all-zero, mean delta vs foreground ~-0.021.
     bool NativeHost::DumpLivePassTree(AZStd::string& result, AZStd::string& error) const
     {
         if (!m_open)
@@ -1920,6 +2010,655 @@ namespace IsaacLabBridge::Host
         return true;
     }
 
+
+    namespace
+    {
+        AZStd::vector<AZStd::string> HierarchyFromPath(const AZ::Name& pathName)
+        {
+            AZStd::vector<AZStd::string> hierarchy;
+            const AZStd::string path(pathName.GetCStr() ? pathName.GetCStr() : "");
+            AZStd::string token;
+            for (size_t i = 0; i <= path.size(); ++i)
+            {
+                if (i == path.size() || path[i] == '.')
+                {
+                    if (!token.empty())
+                    {
+                        hierarchy.push_back(token);
+                        token.clear();
+                    }
+                }
+                else
+                {
+                    token.push_back(path[i]);
+                }
+            }
+            return hierarchy;
+        }
+
+        const AZ::RPI::Pass* FindPassWithSlot(
+            const AZ::RPI::Pass* pass, const char* slotName, const AZ::RPI::PassAttachmentBinding** outBinding)
+        {
+            if (!pass)
+            {
+                return nullptr;
+            }
+            for (const auto& binding : pass->GetAttachmentBindings())
+            {
+                if (binding.m_name == AZ::Name(slotName) && binding.GetAttachment())
+                {
+                    if (outBinding)
+                    {
+                        *outBinding = &binding;
+                    }
+                    return pass;
+                }
+            }
+            if (const auto* parent = azrtti_cast<const AZ::RPI::ParentPass*>(pass))
+            {
+                for (const auto& child : parent->GetChildren())
+                {
+                    if (const AZ::RPI::Pass* found = FindPassWithSlot(child.get(), slotName, outBinding))
+                    {
+                        return found;
+                    }
+                }
+            }
+            return nullptr;
+        }
+
+        const char* ReadbackStateName(AZ::RPI::AttachmentReadback::ReadbackState state)
+        {
+            switch (state)
+            {
+            case AZ::RPI::AttachmentReadback::ReadbackState::Uninitialized: return "Uninitialized";
+            case AZ::RPI::AttachmentReadback::ReadbackState::Idle: return "Idle";
+            case AZ::RPI::AttachmentReadback::ReadbackState::AttachmentSet: return "AttachmentSet";
+            case AZ::RPI::AttachmentReadback::ReadbackState::Reading: return "Reading";
+            case AZ::RPI::AttachmentReadback::ReadbackState::Success: return "Success";
+            case AZ::RPI::AttachmentReadback::ReadbackState::Failed: return "Failed";
+            default: return "Unknown";
+            }
+        }
+
+        std::uint32_t ChannelCountFromFormat(AZ::RHI::Format format, NativeHost::OffscreenAov aov)
+        {
+            switch (format)
+            {
+            case AZ::RHI::Format::R8G8B8A8_UNORM:
+            case AZ::RHI::Format::R8G8B8A8_UNORM_SRGB:
+            case AZ::RHI::Format::B8G8R8A8_UNORM:
+            case AZ::RHI::Format::B8G8R8A8_UNORM_SRGB:
+                return 4;
+            case AZ::RHI::Format::R32_FLOAT:
+            case AZ::RHI::Format::R16_FLOAT:
+            case AZ::RHI::Format::R8_UNORM:
+                return 1;
+            default:
+                return aov == NativeHost::OffscreenAov::Color ? 4u : 1u;
+            }
+        }
+    }
+
+    bool NativeHost::CreateOffscreenView(std::int32_t viewId, const OffscreenDesc& desc, AZStd::string& error)
+    {
+        if (!m_open)
+        {
+            error = "native host is not open";
+            return false;
+        }
+        if (viewId <= 0)
+        {
+            error = "view_id must be a positive integer";
+            return false;
+        }
+        if (desc.width <= 0 || desc.height <= 0)
+        {
+            error = "offscreen view width and height must be positive";
+            return false;
+        }
+        {
+            AZStd::scoped_lock lock(m_offscreenMutex);
+            if (m_offscreenViews.find(viewId) != m_offscreenViews.end())
+            {
+                error = "offscreen view already exists";
+                return false;
+            }
+        }
+
+        auto* contexts = AZ::RPI::ViewportContextRequests::Get();
+        auto viewport = contexts ? contexts->GetDefaultViewportContext() : nullptr;
+        if (!viewport)
+        {
+            error = "default native viewport is unavailable";
+            return false;
+        }
+        auto scene = viewport->GetRenderScene();
+        if (!scene)
+        {
+            error = "default viewport has no render scene";
+            return false;
+        }
+
+        const AZStd::string templateName = desc.pipelineTemplate.empty()
+            ? AZStd::string("MainPipelineRenderToTexture")
+            : desc.pipelineTemplate;
+        const AZStd::string pipelineName = AZStd::string::format("IsaacLabOffscreen_%d", viewId);
+
+        AZ::RPI::RenderPipelineDescriptor pipelineDesc;
+        pipelineDesc.m_name = pipelineName;
+        pipelineDesc.m_rootPassTemplate = templateName;
+        pipelineDesc.m_mainViewTagName = "MainCamera";
+        pipelineDesc.m_defaultAAMethod = "MSAA";
+        if (auto* rpi = AZ::RPI::RPISystemInterface::Get())
+        {
+            pipelineDesc.m_renderSettings.m_multisampleState = rpi->GetApplicationMultisampleState();
+        }
+        pipelineDesc.m_renderSettings.m_size.m_width = static_cast<uint32_t>(desc.width);
+        pipelineDesc.m_renderSettings.m_size.m_height = static_cast<uint32_t>(desc.height);
+        pipelineDesc.m_renderSettings.m_format = AZ::RHI::Format::R8G8B8A8_UNORM;
+
+        AZ::RPI::RenderPipelinePtr pipeline = AZ::RPI::RenderPipeline::CreateRenderPipeline(pipelineDesc);
+        if (!pipeline || !pipeline->GetRootPass())
+        {
+            error = "failed to create offscreen render pipeline from template " + templateName;
+            return false;
+        }
+        if (pipeline->GetWindowHandle() != nullptr)
+        {
+            if (auto* scenePtr = pipeline->GetScene())
+            {
+                scenePtr->RemoveRenderPipeline(pipeline->GetId());
+            }
+            error = "offscreen pipeline unexpectedly bound a window swapchain";
+            return false;
+        }
+
+        auto* renderToTexture = azrtti_cast<AZ::RPI::RenderToTexturePass*>(pipeline->GetRootPass().get());
+        if (!renderToTexture)
+        {
+            error = "root pass is not RenderToTexturePass; template must be MainPipelineRenderToTexture";
+            return false;
+        }
+        renderToTexture->ResizeOutput(static_cast<uint32_t>(desc.width), static_cast<uint32_t>(desc.height));
+
+        scene->AddRenderPipeline(pipeline);
+
+        auto view = AZ::RPI::View::CreateView(
+            AZ::Name(AZStd::string::format("IsaacLabOffscreenCamera_%d", viewId)),
+            AZ::RPI::View::UsageCamera);
+        if (!view)
+        {
+            scene->RemoveRenderPipeline(pipeline->GetId());
+            error = "failed to create offscreen view";
+            return false;
+        }
+        if (auto defaultView = viewport->GetDefaultView())
+        {
+            view->SetWorldToViewMatrix(defaultView->GetWorldToViewMatrix());
+            view->SetViewToClipMatrix(defaultView->GetViewToClipMatrix());
+        }
+        pipeline->SetDefaultView(view);
+
+        auto state = AZStd::make_unique<OffscreenViewState>();
+        state->viewId = viewId;
+        state->width = desc.width;
+        state->height = desc.height;
+        state->pipelineTemplate = templateName;
+        state->pipelineName = pipeline->GetId().GetCStr() ? pipeline->GetId().GetCStr() : pipelineName.c_str();
+        state->pipeline = pipeline;
+        state->view = view;
+
+        AZStd::scoped_lock lock(m_offscreenMutex);
+        m_offscreenViews.emplace(viewId, AZStd::move(state));
+        return true;
+    }
+
+    void NativeHost::DestroyAllOffscreenViews()
+    {
+        AZStd::vector<std::int32_t> ids;
+        {
+            AZStd::scoped_lock lock(m_offscreenMutex);
+            ids.reserve(m_offscreenViews.size());
+            for (const auto& entry : m_offscreenViews)
+            {
+                ids.push_back(entry.first);
+            }
+            m_pendingOffscreenCaptureId = 0;
+            for (auto& entry : m_offscreenCaptures)
+            {
+                if (entry.second && !entry.second->completed.load())
+                {
+                    entry.second->state = OffscreenReadbackState::Failed;
+                    entry.second->completed.store(true);
+                }
+            }
+        }
+        for (std::int32_t id : ids)
+        {
+            AZStd::string ignored;
+            DestroyOffscreenView(id, ignored);
+        }
+        AZStd::scoped_lock lock(m_offscreenMutex);
+        m_offscreenCaptures.clear();
+        m_offscreenViews.clear();
+    }
+
+    bool NativeHost::DestroyOffscreenView(std::int32_t viewId, AZStd::string& error)
+    {
+        AZ::RPI::RenderPipelinePtr pipeline;
+        {
+            AZStd::scoped_lock lock(m_offscreenMutex);
+            auto it = m_offscreenViews.find(viewId);
+            if (it == m_offscreenViews.end() || !it->second)
+            {
+                error = "offscreen view not found";
+                return false;
+            }
+            pipeline = it->second->pipeline;
+            for (auto& entry : m_offscreenCaptures)
+            {
+                auto& capture = entry.second;
+                if (!capture || capture->viewId != viewId)
+                {
+                    continue;
+                }
+                if (m_pendingOffscreenCaptureId == entry.first)
+                {
+                    m_pendingOffscreenCaptureId = 0;
+                }
+                if (!capture->completed.load())
+                {
+                    capture->state = OffscreenReadbackState::Failed;
+                    capture->completed.store(true);
+                }
+            }
+            m_offscreenViews.erase(it);
+        }
+        if (pipeline)
+        {
+            if (AZ::RPI::Scene* scene = pipeline->GetScene())
+            {
+                scene->RemoveRenderPipeline(pipeline->GetId());
+            }
+        }
+        return true;
+    }
+
+    bool NativeHost::ResolveLiveOffscreenSlots(OffscreenViewState& view, AZStd::string& error) const
+    {
+        if (!view.pipeline || !view.pipeline->GetRootPass())
+        {
+            error = "offscreen pipeline has no live root pass";
+            return false;
+        }
+        const AZ::RPI::Pass* root = view.pipeline->GetRootPass().get();
+        const AZ::RPI::PassAttachmentBinding* colorBinding = nullptr;
+        const AZ::RPI::Pass* colorPass = FindPassWithSlot(root, "Output", &colorBinding);
+        // Prefer the RenderToTexture root Output, not a nested child Output.
+        if (azrtti_cast<const AZ::RPI::RenderToTexturePass*>(root))
+        {
+            if (const auto* rootBinding = [&]() -> const AZ::RPI::PassAttachmentBinding* {
+                    for (const auto& binding : root->GetAttachmentBindings())
+                    {
+                        if (binding.m_name == AZ::Name("Output") && binding.GetAttachment())
+                        {
+                            return &binding;
+                        }
+                    }
+                    return nullptr;
+                }())
+            {
+                colorPass = root;
+                colorBinding = rootBinding;
+            }
+        }
+        if (!colorPass || !colorBinding || !colorBinding->GetAttachment())
+        {
+            error = "failed to resolve live offscreen color Output slot";
+            return false;
+        }
+        const auto colorAttachment = colorBinding->GetAttachment();
+        if (colorAttachment->m_descriptor.m_type != AZ::RHI::AttachmentType::Image)
+        {
+            error = "offscreen color attachment is not an image";
+            return false;
+        }
+        const auto& colorImage = colorAttachment->m_descriptor.m_image;
+        if (colorImage.m_size.m_width != static_cast<uint32_t>(view.width) ||
+            colorImage.m_size.m_height != static_cast<uint32_t>(view.height))
+        {
+            error = AZStd::string::format(
+                "offscreen color attachment size %ux%u does not match declared %dx%d; pipeline may not have rebuilt yet",
+                colorImage.m_size.m_width, colorImage.m_size.m_height, view.width, view.height);
+            return false;
+        }
+        const AZStd::string colorPath(colorAttachment->m_path.GetCStr() ? colorAttachment->m_path.GetCStr() : "");
+        if (colorPath.find("WindowContextAttachment_") != AZStd::string::npos)
+        {
+            error = "offscreen color att_path is still a window swapchain attachment";
+            return false;
+        }
+        view.colorHierarchy = HierarchyFromPath(colorPass->GetPathName());
+        view.colorSlot = "Output";
+        view.colorAttachmentPath = colorPath;
+        view.colorFormat = colorImage.m_format;
+        view.colorSampleCount = colorImage.m_multisampleState.m_samples;
+
+        const AZ::RPI::PassAttachmentBinding* depthBinding = nullptr;
+        const AZ::RPI::Pass* depthPass = FindPassWithSlot(root, "DepthLinear", &depthBinding);
+        AZStd::string depthSlot = "DepthLinear";
+        if (!depthPass)
+        {
+            depthBinding = nullptr;
+            depthPass = FindPassWithSlot(root, "LinearDepth", &depthBinding);
+            depthSlot = "LinearDepth";
+        }
+        if (!depthPass || !depthBinding || !depthBinding->GetAttachment())
+        {
+            error = "failed to resolve live offscreen DepthLinear/LinearDepth slot";
+            return false;
+        }
+        const auto depthAttachment = depthBinding->GetAttachment();
+        if (depthAttachment->m_descriptor.m_type != AZ::RHI::AttachmentType::Image)
+        {
+            error = "offscreen depth attachment is not an image";
+            return false;
+        }
+        const auto& depthImage = depthAttachment->m_descriptor.m_image;
+        if (depthImage.m_size.m_width != static_cast<uint32_t>(view.width) ||
+            depthImage.m_size.m_height != static_cast<uint32_t>(view.height))
+        {
+            error = AZStd::string::format(
+                "offscreen depth attachment size %ux%u does not match declared %dx%d; pipeline may not have rebuilt yet",
+                depthImage.m_size.m_width, depthImage.m_size.m_height, view.width, view.height);
+            return false;
+        }
+        view.depthHierarchy = HierarchyFromPath(depthPass->GetPathName());
+        view.depthSlot = depthSlot;
+        view.depthAttachmentPath = depthAttachment->m_path.GetCStr() ? depthAttachment->m_path.GetCStr() : "";
+        view.depthFormat = depthImage.m_format;
+        view.depthSampleCount = depthImage.m_multisampleState.m_samples;
+        return true;
+    }
+
+    void NativeHost::OnOffscreenAttachmentReadback(
+        std::uint64_t captureId, const AZ::RPI::AttachmentReadback::ReadbackResult& result)
+    {
+        // Runs on Atom's "DeviceFence WaitOnCpu Thread". Copy into C++ staging only.
+        // Do not touch Python objects, the GIL, Tick, or Lab physics.
+        AZStd::scoped_lock lock(m_offscreenMutex);
+        auto it = m_offscreenCaptures.find(captureId);
+        if (it == m_offscreenCaptures.end() || !it->second)
+        {
+            return;
+        }
+        OffscreenCaptureState& capture = *it->second;
+        capture.atomState = result.m_state;
+        capture.imageDescriptor = result.m_imageDescriptor;
+        if (result.m_state == AZ::RPI::AttachmentReadback::ReadbackState::Success && result.m_dataBuffer)
+        {
+            capture.staging.assign(result.m_dataBuffer->begin(), result.m_dataBuffer->end());
+            capture.state = OffscreenReadbackState::Success;
+        }
+        else
+        {
+            capture.staging.clear();
+            capture.state = OffscreenReadbackState::Failed;
+        }
+        if (m_pendingOffscreenCaptureId == captureId)
+        {
+            m_pendingOffscreenCaptureId = 0;
+        }
+        capture.completed.store(true, AZStd::memory_order_release);
+    }
+
+    bool NativeHost::FillReadbackInfoLocked(const OffscreenCaptureState& capture, ReadbackInfo& info) const
+    {
+        info = {};
+        info.pin = capture.pin;
+        info.pin.captureId = capture.captureId;
+        info.aov = capture.aov;
+        info.state = capture.state;
+        info.format = capture.imageDescriptor.m_format;
+        info.formatName = AZ::RHI::ToString(capture.imageDescriptor.m_format);
+        if (info.formatName.empty())
+        {
+            info.formatName = "Unknown";
+        }
+        info.width = capture.imageDescriptor.m_size.m_width;
+        info.height = capture.imageDescriptor.m_size.m_height;
+        info.sampleCount = capture.imageDescriptor.m_multisampleState.m_samples;
+        info.channels = ChannelCountFromFormat(info.format, capture.aov);
+        info.byteCount = capture.staging.size();
+        const std::uint32_t formatSize = AZ::RHI::GetFormatSize(info.format);
+        if (info.height > 0 && (info.byteCount % info.height) == 0)
+        {
+            info.bytesPerRow = static_cast<std::uint32_t>(info.byteCount / info.height);
+        }
+        else if (formatSize > 0)
+        {
+            info.bytesPerRow = info.width * formatSize;
+        }
+        info.passHierarchy = capture.passHierarchy;
+        info.slotName = capture.slotName;
+        info.attachmentPath = capture.attachmentPath;
+        info.readbackStateName = ReadbackStateName(capture.atomState);
+        if (capture.state == OffscreenReadbackState::Pending)
+        {
+            info.readbackStateName = "Pending";
+        }
+        else if (capture.state == OffscreenReadbackState::Failed && capture.atomState != AZ::RPI::AttachmentReadback::ReadbackState::Failed)
+        {
+            if (info.readbackStateName != AZStd::string("Failed"))
+            {
+                info.readbackStateName = "Failed";
+            }
+        }
+        return true;
+    }
+
+    bool NativeHost::SubmitOffscreenReadback(
+        std::int32_t viewId, std::uint32_t aovs, const FramePin& pin, std::uint64_t& captureId, AZStd::string& error)
+    {
+        captureId = 0;
+        if (!m_open)
+        {
+            error = "native host is not open";
+            return false;
+        }
+        if (m_captureState == "pending")
+        {
+            error = "one capture is already pending";
+            return false;
+        }
+        const bool wantColor = (aovs & static_cast<std::uint32_t>(OffscreenAov::Color)) != 0;
+        const bool wantDepth = (aovs & static_cast<std::uint32_t>(OffscreenAov::DepthLinear)) != 0;
+        if (wantColor == wantDepth)
+        {
+            error = "submit_offscreen_readback requires exactly one of Color or DepthLinear";
+            return false;
+        }
+
+        OffscreenViewState* view = nullptr;
+        {
+            AZStd::scoped_lock lock(m_offscreenMutex);
+            if (m_pendingOffscreenCaptureId != 0)
+            {
+                error = "one offscreen readback is already pending";
+                return false;
+            }
+            auto it = m_offscreenViews.find(viewId);
+            if (it == m_offscreenViews.end() || !it->second)
+            {
+                error = "offscreen view not found";
+                return false;
+            }
+            view = it->second.get();
+        }
+
+        if (!ResolveLiveOffscreenSlots(*view, error))
+        {
+            return false;
+        }
+
+        bool canCapture = false;
+        AZ::Render::FrameCaptureRequestBus::BroadcastResult(canCapture, &AZ::Render::FrameCaptureRequests::CanCapture);
+        if (!canCapture)
+        {
+            error = "capture unavailable: Atom readback handler or RHI is not ready";
+            return false;
+        }
+
+        const OffscreenAov aov = wantColor ? OffscreenAov::Color : OffscreenAov::DepthLinear;
+        const AZStd::vector<AZStd::string>& hierarchy = wantColor ? view->colorHierarchy : view->depthHierarchy;
+        const AZStd::string& slot = wantColor ? view->colorSlot : view->depthSlot;
+        const AZStd::string& attPath = wantColor ? view->colorAttachmentPath : view->depthAttachmentPath;
+        if (hierarchy.empty() || slot.empty())
+        {
+            error = "live pass hierarchy for the requested AOV is empty";
+            return false;
+        }
+
+        auto capture = AZStd::make_unique<OffscreenCaptureState>();
+        const std::uint64_t newId = m_nextOffscreenCaptureId++;
+        capture->captureId = newId;
+        capture->viewId = viewId;
+        capture->aov = aov;
+        capture->pin = pin;
+        capture->pin.captureId = newId;
+        if (capture->pin.sceneGeneration == 0)
+        {
+            capture->pin.sceneGeneration = m_assignedGeneration.load();
+        }
+        capture->pin.frameId = (pin.frameId >= 0) ? pin.frameId : m_lastTickReceipt.lastAppliedFrameId;
+        capture->passHierarchy = hierarchy;
+        capture->slotName = slot;
+        capture->attachmentPath = attPath;
+        capture->state = OffscreenReadbackState::Pending;
+        OffscreenCaptureState* raw = capture.get();
+
+        {
+            AZStd::scoped_lock lock(m_offscreenMutex);
+            m_offscreenCaptures.emplace(newId, AZStd::move(capture));
+            m_pendingOffscreenCaptureId = newId;
+        }
+
+        AZ::RPI::AttachmentReadback::CallbackFunction callback =
+            [this, newId](const AZ::RPI::AttachmentReadback::ReadbackResult& result)
+        {
+            OnOffscreenAttachmentReadback(newId, result);
+        };
+
+        AZ::Render::FrameCaptureOutcome outcome = AZ::Failure(AZ::Render::FrameCaptureError{});
+        AZ::Render::FrameCaptureRequestBus::BroadcastResult(
+            outcome,
+            &AZ::Render::FrameCaptureRequests::CapturePassAttachmentWithCallback,
+            callback,
+            hierarchy,
+            slot,
+            AZ::RPI::PassAttachmentReadbackOption::Output);
+        if (!outcome.IsSuccess())
+        {
+            AZStd::scoped_lock lock(m_offscreenMutex);
+            if (m_pendingOffscreenCaptureId == newId)
+            {
+                m_pendingOffscreenCaptureId = 0;
+            }
+            if (auto it = m_offscreenCaptures.find(newId); it != m_offscreenCaptures.end() && it->second)
+            {
+                it->second->state = OffscreenReadbackState::Failed;
+                it->second->completed.store(true);
+            }
+            error = "CapturePassAttachmentWithCallback failed: " + outcome.GetError().m_errorMessage;
+            return false;
+        }
+        raw->atomCaptureId = outcome.GetValue();
+        captureId = newId;
+        return true;
+    }
+
+    bool NativeHost::PollOffscreenReadback(
+        std::uint64_t captureId,
+        OffscreenReadbackState& state,
+        ReadbackInfo& info,
+        const void*& data,
+        size_t& bytes,
+        AZStd::string& error)
+    {
+        // Must never pump Tick.
+        data = nullptr;
+        bytes = 0;
+        state = OffscreenReadbackState::Idle;
+        if (!m_open)
+        {
+            error = "native host is not open";
+            return false;
+        }
+        AZStd::scoped_lock lock(m_offscreenMutex);
+        auto it = m_offscreenCaptures.find(captureId);
+        if (it == m_offscreenCaptures.end() || !it->second)
+        {
+            error = "offscreen capture_id not found";
+            return false;
+        }
+        const OffscreenCaptureState& capture = *it->second;
+        FillReadbackInfoLocked(capture, info);
+        state = capture.state;
+        if (state == OffscreenReadbackState::Success)
+        {
+            if (!capture.staging.empty())
+            {
+                data = capture.staging.data();
+                bytes = capture.staging.size();
+            }
+        }
+        return true;
+    }
+
+    bool NativeHost::CopyOffscreenReadback(
+        std::uint64_t captureId, void* dst, size_t dstBytes, ReadbackInfo& info, AZStd::string& error)
+    {
+        if (!m_open)
+        {
+            error = "native host is not open";
+            return false;
+        }
+        if (!dst)
+        {
+            error = "destination buffer is null";
+            return false;
+        }
+        AZStd::scoped_lock lock(m_offscreenMutex);
+        auto it = m_offscreenCaptures.find(captureId);
+        if (it == m_offscreenCaptures.end() || !it->second)
+        {
+            error = "offscreen capture_id not found";
+            return false;
+        }
+        const OffscreenCaptureState& capture = *it->second;
+        FillReadbackInfoLocked(capture, info);
+        if (capture.state != OffscreenReadbackState::Success)
+        {
+            error = AZStd::string::format(
+                "offscreen readback is not Success (state=%s)",
+                info.readbackStateName.c_str());
+            return false;
+        }
+        if (dstBytes < capture.staging.size())
+        {
+            error = AZStd::string::format(
+                "destination buffer is too small: need %zu bytes, got %zu",
+                capture.staging.size(), dstBytes);
+            return false;
+        }
+        if (!capture.staging.empty())
+        {
+            memcpy(dst, capture.staging.data(), capture.staging.size());
+        }
+        return true;
+    }
+
     void NativeHost::Close()
     {
         Shutdown();
@@ -1927,6 +2666,7 @@ namespace IsaacLabBridge::Host
 
     void NativeHost::Shutdown()
     {
+        DestroyAllOffscreenViews();
         AZ::Render::FrameCaptureNotificationBus::Handler::BusDisconnect();
         if (m_captureState == "pending")
         {
