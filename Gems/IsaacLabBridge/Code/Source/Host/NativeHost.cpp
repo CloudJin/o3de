@@ -235,8 +235,17 @@ namespace IsaacLabBridge::Host
 
         void TraceShutdown(const char* msg)
         {
+            // R06 / PTC-33: default Close must not append to a hardcoded author
+            // evidence path. Only write when ISAACLAB_O3DE_SHUTDOWN_TRACE is set
+            // to a writable file path; unset/empty means the diagnostic is off.
+            char path[MAX_PATH] = {};
+            const DWORD n = ::GetEnvironmentVariableA("ISAACLAB_O3DE_SHUTDOWN_TRACE", path, MAX_PATH);
+            if (n == 0 || n >= MAX_PATH)
+            {
+                return;
+            }
             FILE* file = nullptr;
-            if (fopen_s(&file, "C:\\Users\\cloud.jin\\Workspace\\tmp\\r05_native_context_20261126\\native_shutdown_trace.txt", "a") == 0 && file)
+            if (fopen_s(&file, path, "a") == 0 && file)
             {
                 SYSTEMTIME st{};
                 ::GetLocalTime(&st);
@@ -1841,12 +1850,12 @@ namespace IsaacLabBridge::Host
     //   on the display target was present. Measured lighting-target clears include
     //   OpaquePass.Forward.DiffuseOutput rgba=[0,0,0,0] and SpecularOutput rgba=[0.4,0.4,0.4,0].
     //   SkyBoxPass draws with load=Load (no clear). A single default RGB for the final
-    //   image background is therefore not established from descriptors alone; keep A.14
-    //   open for pixel confirmation in R01/R06, but record the clears above.
+    //   image background is therefore not established from descriptors alone.
+    //   R01-R06 did not close pixel-level background semantics; A.14 remains open.
     //
     // A.3 PipelineOutput typeness is R8G8B8A8_UNORM (not R8G8B8A8_UNORM_SRGB). Upstream
     //   lighting is R16G16B16A16_FLOAT before DisplayMapper. sRGB vs linear encoding,
-    //   alpha meaning, and premultiply remain unverified without pixel evidence (R01/R06).
+    //   alpha meaning, and premultiply remain unverified (A.3 still open after R06).
     //
     // R01 / PTC-28 live offscreen RTT freeze from the 2026-11-26 17:46:56-17:46:58
     // Asia/Shanghai author-side probe (isaaclabempty, exclusive Create, 60 startup
@@ -1885,9 +1894,10 @@ namespace IsaacLabBridge::Host
     //     (this run: unique_rgb=29672, nonzero_pixels=76790,
     //     channel means ~110.58/95.94/79.66/253.22).
     //   DepthLinear: ReadbackState::Success, 307200 bytes, all finite, uniform 1024.0
-    //     (likely far-plane/sky of isaaclabempty; not all-zero; geometry is R02).
-    //   A.19: window minimized (IsIconic=true) still Success at 320x240, not
-    //     all-zero, mean delta vs foreground ~-0.021.
+    //     in that empty-level session. R03 showed this value is exactly far (the
+    //     session far was 1024), not a magic constant and not +inf / 0.0.
+    //   A.19 (R01 minimized smoke; closed quantitatively by R04): window
+    //     minimized (IsIconic=true) still Success at 320x240, not all-zero.
     //
     // R02 / PTC-29 camera convention (source + implementation, 2026-11-26):
     //   Lab update_camera orientations are quat_w_world (C2): +X forward, +Y left,
@@ -1899,6 +1909,38 @@ namespace IsaacLabBridge::Host
     //   Projection is written with View::SetViewToClipMatrix using reverse-Z
     //   MakeFrustumMatrixRH from (fx,fy,cx,cy,near,far,width,height). Do not
     //   hard-code live pipeline instance names when resolving the RTT tree.
+    //
+    // R03 / PTC-30 DepthLinear formula (numerical oracle; written back by R06):
+    //   Quantity is meters of distance_to_image_plane, already linearized under
+    //   reverseDepth=true. Do not invert reversed-Z again. The current API does
+    //   not expose reverseDepth=false; no false comparison was performed.
+    //   Raw miss/sky/clear sentinel: DepthLinear == far (exact on this path;
+    //   implementations may use z >= far - 1e-3). Not 0.0, not +inf, not NaN.
+    //   Lab conversion, default depth_clipping_behavior="none" (align with RTX;
+    //   never default-rewrite miss to 0.0 unless the user set "zero"):
+    //     miss -> +inf if "none"; 0.0 if "zero"; far if "max"; else z.
+    //   A.2 distance_to_camera remains unverified.
+    //
+    // R04 / PTC-31 and R05 / PTC-32 lifecycle boundaries (R06 write-back):
+    //   A.19 is closed: foreground, unfocused-not-minimized, and minimized
+    //   offscreen Color+Depth readbacks are Success and non-black; Depth matches
+    //   the foreground buffer. Capture does not depend on swapchain present.
+    //   A.6 is feasible (console-mode + real DX12, window_handle=0,
+    //   swapchain=null, is_null_rhi=false) but windowless sessions must be
+    //   process-isolated: windowless Close is not a clean destructor (the
+    //   process may exit 0xC0000005 after results are written). A single rc=0
+    //   is not a no-leak proof. Phase 1 still defaults to headless=False and
+    //   does not open O3DERendererCfg.headless=True. CanCapture() is only
+    //   !IsNullRHI() and does not close A.6 by itself.
+    //   Same-process Close() followed by Create() is known to crash
+    //   (0xC0000005) and is forbidden. New sessions require a new process.
+    //   N02 resource-release assertion gap remains open.
+    //   Always resolve the live RTT tree; do not treat 1920x1080,
+    //   WindowContextAttachment_*, MainPipeline_-10, or a single run's
+    //   IsaacLabOffscreen_1 as a stable contract.
+    //   TraceShutdown is off by default; set ISAACLAB_O3DE_SHUTDOWN_TRACE to
+    //   a writable file path to append diagnostics. Do not hard-code an
+    //   author evidence directory.
     //
 
     bool NativeHost::DumpLivePassTree(AZStd::string& result, AZStd::string& error) const
