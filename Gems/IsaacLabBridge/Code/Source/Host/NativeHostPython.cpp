@@ -35,23 +35,28 @@ namespace
     bool ParseCreateArgs(PyObject* args, PyObject* kwargs, IsaacLabBridge::Host::NativeHost::CreateParams& params)
     {
         static const char* kwlist[] = {
-            "engine_path", "project_path", "profile_bin_path", "project_build_path", "log_path", nullptr
+            "engine_path", "project_path", "profile_bin_path", "project_build_path", "log_path",
+            "create_window", "headless_probe", nullptr
         };
         const char* enginePath = nullptr;
         const char* projectPath = nullptr;
         const char* profileBinPath = nullptr;
         const char* projectBuildPath = "build/windows";
         const char* logPath = "";
+        int createWindow = 1;
+        int headlessProbe = 0;
         if (!PyArg_ParseTupleAndKeywords(
                 args,
                 kwargs,
-                "sss|ss:create",
+                "sss|ss$pp:create",
                 const_cast<char**>(kwlist),
                 &enginePath,
                 &projectPath,
                 &profileBinPath,
                 &projectBuildPath,
-                &logPath))
+                &logPath,
+                &createWindow,
+                &headlessProbe))
         {
             return false;
         }
@@ -66,6 +71,9 @@ namespace
         {
             params.logPath = logPath;
         }
+        // Default remains windowed. headless_probe=True or create_window=False
+        // selects the R04 windowless DX12 console-mode path only.
+        params.createWindow = (createWindow != 0) && (headlessProbe == 0);
         return true;
     }
 
@@ -477,6 +485,96 @@ extern "C"
     static PyObject* NativeWindowHandle(PyObject*, PyObject*)
     {
         return PyLong_FromVoidPtr(IsaacLabBridge::Host::NativeHost::Instance().WindowHandle());
+    }
+
+    static PyObject* NativeCanCapture(PyObject*, PyObject*)
+    {
+        if (IsaacLabBridge::Host::NativeHost::Instance().CanCapture())
+        {
+            Py_RETURN_TRUE;
+        }
+        Py_RETURN_FALSE;
+    }
+
+    static PyObject* NativeIsNullRhi(PyObject*, PyObject*)
+    {
+        if (IsaacLabBridge::Host::NativeHost::Instance().IsNullRhi())
+        {
+            Py_RETURN_TRUE;
+        }
+        Py_RETURN_FALSE;
+    }
+
+    static PyObject* NativeDefaultViewportAvailable(PyObject*, PyObject*)
+    {
+        if (IsaacLabBridge::Host::NativeHost::Instance().DefaultViewportAvailable())
+        {
+            Py_RETURN_TRUE;
+        }
+        Py_RETURN_FALSE;
+    }
+
+    static PyObject* NativeCaptureDiagnostics(PyObject*, PyObject*)
+    {
+        const auto diag = IsaacLabBridge::Host::NativeHost::Instance().GetCaptureDiagnostics();
+        PyObject* result = PyDict_New();
+        if (result == nullptr)
+        {
+            return nullptr;
+        }
+        auto setItem = [result](const char* key, PyObject* value) -> bool
+        {
+            if (value == nullptr)
+            {
+                Py_DECREF(result);
+                return false;
+            }
+            const int rc = PyDict_SetItemString(result, key, value);
+            Py_DECREF(value);
+            if (rc != 0)
+            {
+                Py_DECREF(result);
+                return false;
+            }
+            return true;
+        };
+        if (!setItem("window_handle", PyLong_FromVoidPtr(diag.windowHandle)))
+        {
+            return nullptr;
+        }
+        if (!setItem("can_capture", PyBool_FromLong(diag.canCapture ? 1 : 0)))
+        {
+            return nullptr;
+        }
+        if (!setItem("is_null_rhi", PyBool_FromLong(diag.isNullRhi ? 1 : 0)))
+        {
+            return nullptr;
+        }
+        if (!setItem("default_viewport_available", PyBool_FromLong(diag.defaultViewportAvailable ? 1 : 0)))
+        {
+            return nullptr;
+        }
+        if (!setItem("create_window_requested", PyBool_FromLong(diag.createWindowRequested ? 1 : 0)))
+        {
+            return nullptr;
+        }
+        if (!setItem("app_is_headless", PyBool_FromLong(diag.appIsHeadless ? 1 : 0)))
+        {
+            return nullptr;
+        }
+        if (!setItem("app_is_console_mode", PyBool_FromLong(diag.appIsConsoleMode ? 1 : 0)))
+        {
+            return nullptr;
+        }
+        if (!setItem("app_is_game", PyBool_FromLong(diag.appIsGame ? 1 : 0)))
+        {
+            return nullptr;
+        }
+        if (!setItem("rhi_name", PyUnicode_FromString(diag.rhiName.c_str())))
+        {
+            return nullptr;
+        }
+        return result;
     }
 
     static PyObject* NativeTickCount(PyObject*, PyObject*)
@@ -1140,7 +1238,7 @@ extern "C"
         { "get_mapped_scene", NativeGetMappedScene, METH_NOARGS,
           "Return JSON of actual mapped owner/visual entity IDs and model readiness." },
         { "create", reinterpret_cast<PyCFunction>(NativeCreate), METH_VARARGS | METH_KEYWORDS,
-          "Create the in-process O3DE host, open a window, and request IsaacLabEmpty." },
+          "Create the in-process O3DE host and request IsaacLabEmpty. Default create_window=True keeps the Phase 1 windowed path. create_window=False or headless_probe=True is the R04-only windowless DX12 console-mode probe and does not change the default." },
         { "tick", NativeTick, METH_NOARGS, "Pump the Windows message loop, apply any pending transforms, and tick the engine once." },
         { "load_min_scene", NativeLoadMinScene, METH_NOARGS, "Request LoadLevel isaaclabempty from existing cache (once)." },
         { "load_scene", reinterpret_cast<PyCFunction>(NativeLoadScene), METH_VARARGS | METH_KEYWORDS,
@@ -1152,7 +1250,14 @@ extern "C"
         { "close", NativeClose, METH_NOARGS, "Shut down the host (idempotent)." },
         { "is_open", NativeIsOpen, METH_NOARGS, "Return True if the host is running." },
         { "pid", NativePid, METH_NOARGS, "Return the current process id." },
-        { "window_handle", NativeWindowHandle, METH_NOARGS, "Return the default Atom window handle as an integer." },
+        { "window_handle", NativeWindowHandle, METH_NOARGS, "Return the default Atom window handle as an integer (0 if none)." },
+        { "can_capture", NativeCanCapture, METH_NOARGS,
+          "Return FrameCaptureRequests::CanCapture(). This is only !IsNullRHI() and does not inspect HWND; it cannot close appendix A.6 alone." },
+        { "is_null_rhi", NativeIsNullRhi, METH_NOARGS, "Return AZ::RHI::IsNullRHI()." },
+        { "default_viewport_available", NativeDefaultViewportAvailable, METH_NOARGS,
+          "Return True if the default Atom ViewportContext exists." },
+        { "capture_diagnostics", NativeCaptureDiagnostics, METH_NOARGS,
+          "Return HWND, CanCapture, NullRHI, viewport, create_window, RHI name, and ApplicationType flags." },
         { "request_frame_capture", NativeRequestFrameCapture, METH_VARARGS, "Request new owned-swapchain PPM/DDS under host log_path; return JSON receipt." },
         { "frame_capture_status", NativeFrameCaptureStatus, METH_NOARGS, "Return asynchronous Atom readback receipt JSON; this is not compositor-present proof." },
         { "runtime_metadata", NativeRuntimeMetadata, METH_NOARGS, "Read current viewport camera, VSync and RHI; never changes settings or enables GPU queries. Returns JSON." },

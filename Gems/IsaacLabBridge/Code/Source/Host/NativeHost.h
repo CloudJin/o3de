@@ -39,6 +39,26 @@ namespace IsaacLabBridge::Host
             AZStd::string projectBuildPath{ "build/windows" };
             AZStd::string profileBinPath;
             AZStd::string logPath;
+            // R04 / PTC-31 probe-only. Default remains true so the Phase 1
+            // windowed host path is unchanged. When false (or headless_probe),
+            // skip default NativeWindow / swapchain via GameApplication
+            // console-mode + --rhi=dx12. This is not NullRHI, and it is not
+            // SetHeadless(true): Bootstrap's IsHeadless() branch skips the
+            // BRDF pipeline and windowless MSAA init required for RTT.
+            bool createWindow = true;
+        };
+
+        struct CaptureDiagnostics
+        {
+            void* windowHandle = nullptr;
+            bool canCapture = false;
+            bool isNullRhi = false;
+            bool defaultViewportAvailable = false;
+            bool createWindowRequested = true;
+            bool appIsHeadless = false;
+            bool appIsConsoleMode = false;
+            bool appIsGame = false;
+            AZStd::string rhiName;
         };
 
         struct SubmitReceipt
@@ -317,6 +337,13 @@ namespace IsaacLabBridge::Host
         bool IsOpen() const;
         unsigned long ProcessId() const;
         void* WindowHandle() const;
+        //! FrameCaptureSystemComponent::CanCapture() is only !IsNullRHI();
+        //! it does not inspect HWND and cannot close appendix A.6 by itself.
+        bool CanCapture() const;
+        bool IsNullRhi() const;
+        bool DefaultViewportAvailable() const;
+        bool CreateWindowRequested() const { return m_createWindowRequested; }
+        CaptureDiagnostics GetCaptureDiagnostics() const;
         unsigned TickCount() const { return m_tickCount; }
         bool LevelRequested() const { return m_levelRequested; }
         bool SceneReady() const { return m_sceneReady.load(); }
@@ -358,6 +385,7 @@ namespace IsaacLabBridge::Host
         void EndOutstandingCallbackLocked();
 
         bool m_open = false;
+        bool m_createWindowRequested = true;
         bool m_levelRequested = false;
         bool m_busConnected = false;
         bool m_sceneLoaded = false;

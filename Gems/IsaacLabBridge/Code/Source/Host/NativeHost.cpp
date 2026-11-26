@@ -49,6 +49,8 @@
 #include <AzCore/std/smart_ptr/unique_ptr.h>
 #include <AzCore/std/smart_ptr/weak_ptr.h>
 #include <AzFramework/API/ApplicationAPI.h>
+#include <AzFramework/Scene/Scene.h>
+#include <AzFramework/Scene/SceneSystemInterface.h>
 #include <AzFramework/Components/NativeUISystemComponent.h>
 #include <AzFramework/Components/TransformComponent.h>
 #include <AzFramework/Entity/GameEntityContextBus.h>
@@ -63,6 +65,7 @@
 #include <Atom/RPI.Public/Pass/Specific/RenderToTexturePass.h>
 #include <Atom/RPI.Public/Pass/Specific/SwapChainPass.h>
 #include <Atom/RHI/Factory.h>
+#include <Atom/RHI/RHIUtils.h>
 #include <Atom/RHI/SwapChain.h>
 #include <Atom/RHI.Reflect/AttachmentEnums.h>
 #include <Atom/RHI.Reflect/Format.h>
@@ -93,6 +96,10 @@ namespace IsaacLabBridge::Host
 {
     namespace
     {
+        // Declared before HostGameApplication so MergeSettingsToRegistry can
+        // see it. Default remains windowed.
+        bool s_createWindowRequested = true;
+
         class HostGameApplication final : public AzGameFramework::GameApplication
         {
         public:
@@ -111,6 +118,14 @@ namespace IsaacLabBridge::Host
                 }
                 registry.Set("/Amazon/AzCore/Bootstrap/wait_for_connect", AZ::s64{0});
                 registry.Set("/Amazon/AzCore/Bootstrap/connect_to_remote", AZ::s64{0});
+                // Windowless DX12 probe (R04): official Atom path for "no
+                // NativeWindow but still real RHI + RTT" is ConsoleMode, which
+                // still runs the BRDF pipeline. Do not set this on the default
+                // windowed path.
+                if (!s_createWindowRequested)
+                {
+                    registry.Set("/O3DE/Launcher/Bootstrap/ConsoleMode", true);
+                }
             }
         };
 
@@ -139,6 +154,15 @@ namespace IsaacLabBridge::Host
             // Activate the TCP/shm system component.
             s_argStorage.push_back("--regremove=/O3DE/Gems/IsaacLabBridge");
             s_argStorage.push_back("--regremove=/O3DE/Gems/IsaacLabBridge/Targets/IsaacLabBridge/Modules");
+            s_createWindowRequested = params.createWindow;
+            if (!params.createWindow)
+            {
+                // Explicit real DX12, never NullRHI. --console-mode asks
+                // GameApplication to skip NativeWindow creation.
+                s_argStorage.push_back("--rhi=dx12");
+                s_argStorage.push_back("--console-mode");
+                s_argStorage.push_back("--regset=/O3DE/Launcher/Bootstrap/ConsoleMode=true");
+            }
 
             s_argPointers.reserve(s_argStorage.size());
             for (AZStd::string& arg : s_argStorage)
@@ -164,6 +188,49 @@ namespace IsaacLabBridge::Host
         bool IsFinite4(const float* v)
         {
             return std::isfinite(v[0]) && std::isfinite(v[1]) && std::isfinite(v[2]) && std::isfinite(v[3]);
+        }
+
+        AZ::RPI::ViewportContextPtr ResolveDefaultViewport()
+        {
+            auto* contexts = AZ::RPI::ViewportContextRequests::Get();
+            return contexts ? contexts->GetDefaultViewportContext() : nullptr;
+        }
+
+        AZ::RPI::ScenePtr ResolveDefaultRenderScene()
+        {
+            if (auto viewport = ResolveDefaultViewport())
+            {
+                if (auto scene = viewport->GetRenderScene())
+                {
+                    return scene;
+                }
+            }
+            // Windowless console-mode has no default ViewportContext. The Atom
+            // scene is still registered on the AzFramework Main scene.
+            auto* sceneSystem = AzFramework::SceneSystemInterface::Get();
+            if (!sceneSystem)
+            {
+                return {};
+            }
+            auto frameworkScene = sceneSystem->GetScene(AzFramework::Scene::MainSceneName);
+            if (!frameworkScene)
+            {
+                return {};
+            }
+            if (AZ::RPI::ScenePtr* atomScene = frameworkScene->FindSubsystem<AZ::RPI::ScenePtr>())
+            {
+                return *atomScene;
+            }
+            return {};
+        }
+
+        void WriteApplicationType(rapidjson::Writer<rapidjson::StringBuffer>& w)
+        {
+            AZ::ApplicationTypeQuery appType;
+            AZ::ComponentApplicationBus::Broadcast(&AZ::ComponentApplicationBus::Events::QueryApplicationType, appType);
+            w.Key("app_is_headless"); w.Bool(appType.IsHeadless());
+            w.Key("app_is_console_mode"); w.Bool(appType.IsConsoleMode());
+            w.Key("app_is_game"); w.Bool(appType.IsGame());
         }
 
         void TraceShutdown(const char* msg)
@@ -301,6 +368,8 @@ namespace IsaacLabBridge::Host
         }
 
         m_profileBinPath = params.profileBinPath;
+        m_createWindowRequested = params.createWindow;
+        s_createWindowRequested = params.createWindow;
         m_captureDirectory = params.logPath;
         m_captureState = "idle";
         m_levelRequested = false;
@@ -343,8 +412,15 @@ namespace IsaacLabBridge::Host
         AZ::SettingsRegistryMergeUtils::MergeSettingsToRegistry_AddBuildSystemTargetSpecialization(
             *registry, "IsaacLabO3DEProject_GameLauncher");
 
+        // Default path stays windowed (SetHeadless(false), console-mode off).
+        // Windowless DX12 probe uses ConsoleMode, not SetHeadless(true):
+        // BootstrapSystemComponent::Activate() takes the IsHeadless() branch
+        // first and skips both SetApplicationMultisampleState and the
+        // Initialize() BRDF pipeline that comments say is required "to use it
+        // in render-to-texture pipelines". ConsoleMode skips NativeWindow and
+        // the default swapchain pipeline, but still runs those RTT prerequisites.
         s_app->SetHeadless(false);
-        s_app->SetConsoleModeSupported(false);
+        s_app->SetConsoleModeSupported(!params.createWindow);
 
         AzGameFramework::GameApplication::StartupParameters startupParams;
         s_app->Start({}, startupParams);
@@ -1838,17 +1914,11 @@ namespace IsaacLabBridge::Host
             return false;
         }
 
-        auto* contexts = AZ::RPI::ViewportContextRequests::Get();
-        auto viewport = contexts ? contexts->GetDefaultViewportContext() : nullptr;
-        if (!viewport)
-        {
-            error = "default native viewport is unavailable";
-            return false;
-        }
-        auto scene = viewport->GetRenderScene();
+        auto viewport = ResolveDefaultViewport();
+        auto scene = ResolveDefaultRenderScene();
         if (!scene)
         {
-            error = "default viewport has no render scene";
+            error = "default render scene is unavailable (no viewport scene and no AzFramework Main Atom scene)";
             return false;
         }
         if (scene->GetRenderPipelines().empty())
@@ -1857,8 +1927,7 @@ namespace IsaacLabBridge::Host
             return false;
         }
 
-        const auto viewportSize = viewport->GetViewportSize();
-        auto window = viewport->GetWindowContext();
+        auto window = viewport ? viewport->GetWindowContext() : nullptr;
         auto swapchain = window ? window->GetSwapChain() : nullptr;
         const AZ::RHI::SwapChainDimensions* swapchainDims = nullptr;
         AZ::RHI::SwapChainDimensions swapchainStorage{};
@@ -1882,9 +1951,24 @@ namespace IsaacLabBridge::Host
         w.Key("scene_ready"); w.Bool(m_sceneReady.load());
         w.Key("scene_generation"); w.Uint(m_assignedGeneration.load());
         w.Key("hwnd"); w.Uint64(reinterpret_cast<std::uintptr_t>(WindowHandle()));
-        w.Key("viewport_id"); w.Uint(viewport->GetId());
-        w.Key("viewport_width"); w.Uint(viewportSize.m_width);
-        w.Key("viewport_height"); w.Uint(viewportSize.m_height);
+        w.Key("create_window_requested"); w.Bool(m_createWindowRequested);
+        w.Key("default_viewport_available"); w.Bool(viewport != nullptr);
+        w.Key("can_capture"); w.Bool(CanCapture());
+        w.Key("is_null_rhi"); w.Bool(AZ::RHI::IsNullRHI());
+        WriteApplicationType(w);
+        if (viewport)
+        {
+            const auto viewportSize = viewport->GetViewportSize();
+            w.Key("viewport_id"); w.Int(viewport->GetId());
+            w.Key("viewport_width"); w.Uint(viewportSize.m_width);
+            w.Key("viewport_height"); w.Uint(viewportSize.m_height);
+        }
+        else
+        {
+            w.Key("viewport_id"); w.Null();
+            w.Key("viewport_width"); w.Null();
+            w.Key("viewport_height"); w.Null();
+        }
         w.Key("scene_name"); w.String(SafeCStr(scene->GetName().GetCStr()));
         w.Key("rhi");
         if (AZ::RHI::Factory::IsReady()) { w.String(SafeCStr(AZ::RHI::Factory::Get().GetName().GetCStr())); }
@@ -1906,7 +1990,7 @@ namespace IsaacLabBridge::Host
             w.Null();
         }
 
-        auto currentPipeline = viewport->GetCurrentPipeline();
+        AZ::RPI::RenderPipelinePtr currentPipeline = viewport ? viewport->GetCurrentPipeline() : nullptr;
         w.Key("current_pipeline_id");
         WriteNullOrString(w, currentPipeline ? currentPipeline->GetId().GetCStr() : nullptr);
 
@@ -2217,17 +2301,11 @@ namespace IsaacLabBridge::Host
             }
         }
 
-        auto* contexts = AZ::RPI::ViewportContextRequests::Get();
-        auto viewport = contexts ? contexts->GetDefaultViewportContext() : nullptr;
-        if (!viewport)
-        {
-            error = "default native viewport is unavailable";
-            return false;
-        }
-        auto scene = viewport->GetRenderScene();
+        auto viewport = ResolveDefaultViewport();
+        auto scene = ResolveDefaultRenderScene();
         if (!scene)
         {
-            error = "default viewport has no render scene";
+            error = "default render scene is unavailable (no viewport scene and no AzFramework Main Atom scene)";
             return false;
         }
 
@@ -2284,10 +2362,13 @@ namespace IsaacLabBridge::Host
             error = "failed to create offscreen view";
             return false;
         }
-        if (auto defaultView = viewport->GetDefaultView())
+        if (viewport)
         {
-            view->SetWorldToViewMatrix(defaultView->GetWorldToViewMatrix());
-            view->SetViewToClipMatrix(defaultView->GetViewToClipMatrix());
+            if (auto defaultView = viewport->GetDefaultView())
+            {
+                view->SetWorldToViewMatrix(defaultView->GetWorldToViewMatrix());
+                view->SetViewToClipMatrix(defaultView->GetViewToClipMatrix());
+            }
         }
         pipeline->SetDefaultView(view);
 
@@ -3593,5 +3674,43 @@ namespace IsaacLabBridge::Host
         AzFramework::WindowSystemRequestBus::BroadcastResult(nativeHandle, &AzFramework::WindowSystemRequestBus::Events::GetDefaultWindowHandle);
         handle = nativeHandle;
         return handle;
+    }
+
+    bool NativeHost::CanCapture() const
+    {
+        bool canCapture = false;
+        AZ::Render::FrameCaptureRequestBus::BroadcastResult(
+            canCapture, &AZ::Render::FrameCaptureRequests::CanCapture);
+        return canCapture;
+    }
+
+    bool NativeHost::IsNullRhi() const
+    {
+        return AZ::RHI::IsNullRHI();
+    }
+
+    bool NativeHost::DefaultViewportAvailable() const
+    {
+        return ResolveDefaultViewport() != nullptr;
+    }
+
+    NativeHost::CaptureDiagnostics NativeHost::GetCaptureDiagnostics() const
+    {
+        CaptureDiagnostics diag;
+        diag.windowHandle = WindowHandle();
+        diag.canCapture = CanCapture();
+        diag.isNullRhi = IsNullRhi();
+        diag.defaultViewportAvailable = DefaultViewportAvailable();
+        diag.createWindowRequested = m_createWindowRequested;
+        if (AZ::RHI::Factory::IsReady())
+        {
+            diag.rhiName = SafeCStr(AZ::RHI::Factory::Get().GetName().GetCStr());
+        }
+        AZ::ApplicationTypeQuery appType;
+        AZ::ComponentApplicationBus::Broadcast(&AZ::ComponentApplicationBus::Events::QueryApplicationType, appType);
+        diag.appIsHeadless = appType.IsHeadless();
+        diag.appIsConsoleMode = appType.IsConsoleMode();
+        diag.appIsGame = appType.IsGame();
+        return diag;
     }
 }
