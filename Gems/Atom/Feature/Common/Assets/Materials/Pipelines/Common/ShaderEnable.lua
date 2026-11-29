@@ -69,6 +69,7 @@ function Process(context)
     if hasPerPixelDepth or hasPerPixelClip then
         TrySetShaderEnabledWithFallback(context, "depth_customZ", "depth", enableDepthPass)
         TrySetShaderEnabledWithFallback(context, "shadow_customZ", "shadow", enableShadowPass)
+        TrySetShaderEnabled(context, "isaaclabid", enableDepthPass)
         
         -- The main pass could have different names in different pipelines
         TrySetShaderEnabledWithFallback(context, "forward_customZ", "forward", enableMainPass)
@@ -76,6 +77,7 @@ function Process(context)
     else
         TrySetShaderEnabled(context, "depth", enableDepthPass)
         TrySetShaderEnabled(context, "shadow", enableShadowPass)
+        TrySetShaderEnabled(context, "isaaclabid", enableDepthPass)
         TrySetShaderEnabled(context, "depth_customZ", false)
         TrySetShaderEnabled(context, "shadow_customZ", false)
         

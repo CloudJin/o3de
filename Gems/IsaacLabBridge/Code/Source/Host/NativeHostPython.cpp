@@ -668,6 +668,17 @@ extern "C"
         return PyUnicode_FromStringAndSize(result.data(), static_cast<Py_ssize_t>(result.size()));
     }
 
+    static PyObject* NativeGetSegmentationIdTable(PyObject*, PyObject*)
+    {
+        AZStd::string result;
+        AZStd::string error;
+        if (!IsaacLabBridge::Host::NativeHost::Instance().GetSegmentationIdTable(result, error))
+        {
+            return RaiseRuntime(error);
+        }
+        return PyUnicode_FromStringAndSize(result.data(), static_cast<Py_ssize_t>(result.size()));
+    }
+
 
     static PyObject* NativeRequestFrameCapture(PyObject*, PyObject* args)
     {
@@ -1237,6 +1248,8 @@ extern "C"
           "Load a native-only provider-path/cached-model descriptor; return the bound generation." },
         { "get_mapped_scene", NativeGetMappedScene, METH_NOARGS,
           "Return JSON of actual mapped owner/visual entity IDs and model readiness." },
+        { "get_segmentation_id_table", NativeGetSegmentationIdTable, METH_NOARGS,
+          "Return JSON joining mapped (path, visual_index) to runtime object_id / written_id. Not LabelsAPI." },
         { "create", reinterpret_cast<PyCFunction>(NativeCreate), METH_VARARGS | METH_KEYWORDS,
           "Create the in-process O3DE host and request IsaacLabEmpty. Default create_window=True keeps the Phase 1 windowed path. create_window=False or headless_probe=True is the R04-only windowless DX12 console-mode probe and does not change the default." },
         { "tick", NativeTick, METH_NOARGS, "Pump the Windows message loop, apply any pending transforms, and tick the engine once." },
@@ -1306,6 +1319,7 @@ extern "C"
         }
         PyModule_AddIntConstant(module, "OFFSCREEN_AOV_COLOR", 1);
         PyModule_AddIntConstant(module, "OFFSCREEN_AOV_DEPTH_LINEAR", 2);
+        PyModule_AddIntConstant(module, "OFFSCREEN_AOV_SEGMENTATION_ID", 4);
         return module;
     }
 }

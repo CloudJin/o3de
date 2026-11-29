@@ -15,6 +15,7 @@
 #include <Atom/RPI.Reflect/Model/ModelAsset.h>
 #include <AtomLyIntegration/CommonFeatures/Mesh/MeshComponentBus.h>
 #include <AtomLyIntegration/CommonFeatures/Mesh/MeshComponentConstants.h>
+#include <AtomLyIntegration/CommonFeatures/Mesh/MeshHandleStateBus.h>
 #include <AzCore/Asset/AssetManagerBus.h>
 #include <AzCore/Component/ComponentApplicationBus.h>
 #include <AzCore/Component/NonUniformScaleBus.h>
@@ -73,6 +74,8 @@
 #include <Atom/Bootstrap/DefaultWindowBus.h>
 #include <Atom/RPI.Public/View.h>
 #include <Atom/RPI.Public/RPISystemInterface.h>
+#include <Atom/RPI.Public/Pass/PassSystemInterface.h>
+#include <Atom/RHI.Reflect/MultisampleState.h>
 #include <Atom/RPI.Reflect/System/RenderPipelineDescriptor.h>
 #include <Atom/RPI.Public/Pass/Pass.h>
 #include <AzCore/std/parallel/lock.h>
@@ -314,6 +317,11 @@ namespace IsaacLabBridge::Host
         AZStd::string depthAttachmentPath;
         AZ::RHI::Format depthFormat = AZ::RHI::Format::Unknown;
         std::uint32_t depthSampleCount = 0;
+        AZStd::vector<AZStd::string> segmentationHierarchy;
+        AZStd::string segmentationSlot;
+        AZStd::string segmentationAttachmentPath;
+        AZ::RHI::Format segmentationFormat = AZ::RHI::Format::Unknown;
+        std::uint32_t segmentationSampleCount = 0;
         AZStd::atomic<bool> destroying{ false };
     };
 
@@ -1047,6 +1055,82 @@ namespace IsaacLabBridge::Host
                 writer.Key("render_scene"); writer.Bool(AZ::RPI::Scene::GetSceneForEntityId(visual.entityId) != nullptr);
                 writer.Key("mesh_feature_processor"); writer.Bool(
                     AZ::RPI::Scene::GetFeatureProcessorForEntity<AZ::Render::MeshFeatureProcessorInterface>(visual.entityId) != nullptr);
+                writer.EndObject();
+            }
+            writer.EndArray();
+            writer.EndObject();
+        }
+        writer.EndArray();
+        writer.EndObject();
+        result.assign(buffer.GetString(), buffer.GetSize());
+        return true;
+    }
+
+    bool NativeHost::GetSegmentationIdTable(AZStd::string& result, AZStd::string& error) const
+    {
+        if (!m_open || !s_app)
+        {
+            error = "NativeHost is not open.";
+            return false;
+        }
+        if (!m_sceneLoaded || m_mappedObjects.empty() || !EnsureBoundGenerationReady(error))
+        {
+            if (error.empty())
+            {
+                error = "No native mapped scene is loaded.";
+            }
+            return false;
+        }
+        rapidjson::StringBuffer buffer;
+        rapidjson::Writer<rapidjson::StringBuffer> writer(buffer);
+        writer.StartObject();
+        writer.Key("generation"); writer.Uint(m_boundGeneration);
+        writer.Key("source"); writer.String("native_mapped_scene");
+        writer.Key("usd_semantics_labels_api"); writer.Bool(false);
+        writer.Key("shader_written_id_rule"); writer.String("object_id + 1; written 0 is BACKGROUND/clear");
+        writer.Key("objects"); writer.StartArray();
+        for (const auto& object : m_mappedObjects)
+        {
+            const auto ownerId = m_entities.at(object.id);
+            AZ::Entity* owner = nullptr;
+            AZ::ComponentApplicationBus::BroadcastResult(owner, &AZ::ComponentApplicationRequests::FindEntity, ownerId);
+            if (owner == nullptr)
+            {
+                error = "Mapped owner entity no longer exists.";
+                return false;
+            }
+            writer.StartObject();
+            writer.Key("id"); writer.Int64(object.id);
+            writer.Key("path"); writer.String(object.path.c_str());
+            writer.Key("entity_id"); writer.Uint64(static_cast<AZ::u64>(ownerId));
+            writer.Key("visuals"); writer.StartArray();
+            for (size_t visualIndex = 0; visualIndex < object.visuals.size(); ++visualIndex)
+            {
+                const auto& visual = object.visuals[visualIndex];
+                writer.StartObject();
+                writer.Key("visual_index"); writer.Uint(static_cast<unsigned>(visualIndex));
+                writer.Key("entity_id"); writer.Uint64(static_cast<AZ::u64>(visual.entityId));
+                writer.Key("product"); writer.String(visual.product.c_str());
+                const AZ::Render::MeshFeatureProcessorInterface::MeshHandle* meshHandle = nullptr;
+                AZ::Render::MeshHandleStateRequestBus::EventResult(
+                    meshHandle, visual.entityId, &AZ::Render::MeshHandleStateRequestBus::Events::GetMeshHandle);
+                auto* featureProcessor =
+                    AZ::RPI::Scene::GetFeatureProcessorForEntity<AZ::Render::MeshFeatureProcessorInterface>(visual.entityId);
+                const bool handleValid = (meshHandle != nullptr && meshHandle->IsValid());
+                writer.Key("mesh_handle_valid"); writer.Bool(handleValid);
+                writer.Key("mesh_feature_processor"); writer.Bool(featureProcessor != nullptr);
+                if (handleValid && featureProcessor != nullptr)
+                {
+                    const auto objectId = featureProcessor->GetObjectId(*meshHandle);
+                    const std::uint32_t raw = objectId.GetIndex();
+                    writer.Key("object_id"); writer.Uint(raw);
+                    writer.Key("written_id"); writer.Uint(raw + 1u);
+                }
+                else
+                {
+                    writer.Key("object_id"); writer.Null();
+                    writer.Key("written_id"); writer.Null();
+                }
                 writer.EndObject();
             }
             writer.EndArray();
@@ -2308,12 +2392,54 @@ namespace IsaacLabBridge::Host
             case AZ::RHI::Format::B8G8R8A8_UNORM_SRGB:
                 return 4;
             case AZ::RHI::Format::R32_FLOAT:
+            case AZ::RHI::Format::R32_UINT:
+            case AZ::RHI::Format::R32_SINT:
             case AZ::RHI::Format::R16_FLOAT:
             case AZ::RHI::Format::R8_UNORM:
                 return 1;
             default:
                 return aov == NativeHost::OffscreenAov::Color ? 4u : 1u;
             }
+        }
+    }
+
+    namespace
+    {
+        constexpr const char* IsaacLabPassTemplateMapping = "Passes/IsaacLabBridge/AutoLoadPassTemplates.azasset";
+
+        // NativeHost deliberately removes the IsaacLabBridge gem from the settings
+        // registry so IsaacLabBridgeSystemComponent does not start its TCP listener.
+        // PassTemplatesAutoLoader therefore never sees Passes/IsaacLabBridge/AutoLoadPassTemplates.azasset.
+        // Without this load, CreateRenderPipeline(IsaacLabOffscreenRT) leaves m_rootPass
+        // null and Release InitializeRenderPipeline dereferences it (HOST4 AV at
+        // Atom_RPI.Public+0x144438).
+        bool EnsureIsaacLabPassTemplatesLoaded(AZStd::string& error)
+        {
+            static bool s_attempted = false;
+            static bool s_ok = false;
+            if (s_attempted)
+            {
+                if (!s_ok)
+                {
+                    error = "IsaacLab pass templates failed to load earlier in this host process";
+                }
+                return s_ok;
+            }
+            s_attempted = true;
+            auto* passSystem = AZ::RPI::PassSystemInterface::Get();
+            if (!passSystem)
+            {
+                error = "PassSystem is unavailable; cannot load IsaacLab pass templates";
+                return false;
+            }
+            if (!passSystem->LoadPassTemplateMappings(IsaacLabPassTemplateMapping))
+            {
+                error = AZStd::string::format(
+                    "failed to load pass template mappings from %s", IsaacLabPassTemplateMapping);
+                return false;
+            }
+            s_ok = true;
+            return true;
         }
     }
 
@@ -2360,11 +2486,16 @@ namespace IsaacLabBridge::Host
         pipelineDesc.m_name = pipelineName;
         pipelineDesc.m_rootPassTemplate = templateName;
         pipelineDesc.m_mainViewTagName = "MainCamera";
-        pipelineDesc.m_defaultAAMethod = "MSAA";
-        if (auto* rpi = AZ::RPI::RPISystemInterface::Get())
+        if (!EnsureIsaacLabPassTemplatesLoaded(error))
         {
-            pipelineDesc.m_renderSettings.m_multisampleState = rpi->GetApplicationMultisampleState();
+            return false;
         }
+
+        pipelineDesc.m_defaultAAMethod = "MSAA";
+        // A.17: offscreen ID/RTT must not inherit the windowed application's MSAA
+        // state. A 1-sample MultisampleState default is required; copying
+        // GetApplicationMultisampleState() would make sample_count != 1.
+        pipelineDesc.m_renderSettings.m_multisampleState = AZ::RHI::MultisampleState{};
         pipelineDesc.m_renderSettings.m_size.m_width = static_cast<uint32_t>(desc.width);
         pipelineDesc.m_renderSettings.m_size.m_height = static_cast<uint32_t>(desc.height);
         pipelineDesc.m_renderSettings.m_format = AZ::RHI::Format::R8G8B8A8_UNORM;
@@ -2388,7 +2519,7 @@ namespace IsaacLabBridge::Host
         auto* renderToTexture = azrtti_cast<AZ::RPI::RenderToTexturePass*>(pipeline->GetRootPass().get());
         if (!renderToTexture)
         {
-            error = "root pass is not RenderToTexturePass; template must be MainPipelineRenderToTexture";
+            error = "root pass is not RenderToTexturePass; template must be a RenderToTexture pass";
             return false;
         }
         renderToTexture->ResizeOutput(static_cast<uint32_t>(desc.width), static_cast<uint32_t>(desc.height));
@@ -3027,6 +3158,31 @@ namespace IsaacLabBridge::Host
         view.depthAttachmentPath = depthAttachment->m_path.GetCStr() ? depthAttachment->m_path.GetCStr() : "";
         view.depthFormat = depthImage.m_format;
         view.depthSampleCount = depthImage.m_multisampleState.m_samples;
+
+        // Optional. Missing ID pass is not a Color/Depth failure; Submit of SegmentationId
+        // fail-closes if these fields stay empty or violate A.17 (MSAA / non-R32_UINT).
+        view.segmentationHierarchy.clear();
+        view.segmentationSlot.clear();
+        view.segmentationAttachmentPath.clear();
+        view.segmentationFormat = AZ::RHI::Format::Unknown;
+        view.segmentationSampleCount = 0;
+        const AZ::RPI::PassAttachmentBinding* segBinding = nullptr;
+        const AZ::RPI::Pass* segPass = FindPassWithSlot(root, "IdOutput", &segBinding);
+        if (segPass && segBinding && segBinding->GetAttachment() &&
+            segBinding->GetAttachment()->m_descriptor.m_type == AZ::RHI::AttachmentType::Image)
+        {
+            const auto& segImage = segBinding->GetAttachment()->m_descriptor.m_image;
+            if (segImage.m_size.m_width == static_cast<uint32_t>(view.width) &&
+                segImage.m_size.m_height == static_cast<uint32_t>(view.height))
+            {
+                view.segmentationHierarchy = HierarchyFromPath(segPass->GetPathName());
+                view.segmentationSlot = "IdOutput";
+                view.segmentationAttachmentPath =
+                    segBinding->GetAttachment()->m_path.GetCStr() ? segBinding->GetAttachment()->m_path.GetCStr() : "";
+                view.segmentationFormat = segImage.m_format;
+                view.segmentationSampleCount = segImage.m_multisampleState.m_samples;
+            }
+        }
         return true;
     }
 
@@ -3215,9 +3371,11 @@ namespace IsaacLabBridge::Host
         }
         const bool wantColor = (aovs & static_cast<std::uint32_t>(OffscreenAov::Color)) != 0;
         const bool wantDepth = (aovs & static_cast<std::uint32_t>(OffscreenAov::DepthLinear)) != 0;
-        if (wantColor == wantDepth)
+        const bool wantSeg = (aovs & static_cast<std::uint32_t>(OffscreenAov::SegmentationId)) != 0;
+        const int wantCount = (wantColor ? 1 : 0) + (wantDepth ? 1 : 0) + (wantSeg ? 1 : 0);
+        if (wantCount != 1)
         {
-            error = "submit_offscreen_readback requires exactly one of Color or DepthLinear";
+            error = "submit_offscreen_readback requires exactly one of Color, DepthLinear, or SegmentationId";
             return false;
         }
 
@@ -3281,7 +3439,31 @@ namespace IsaacLabBridge::Host
             return false;
         }
 
-        const OffscreenAov aov = wantColor ? OffscreenAov::Color : OffscreenAov::DepthLinear;
+        const OffscreenAov aov = wantColor
+            ? OffscreenAov::Color
+            : (wantDepth ? OffscreenAov::DepthLinear : OffscreenAov::SegmentationId);
+        if (wantSeg)
+        {
+            if (view->segmentationHierarchy.empty() || view->segmentationSlot.empty())
+            {
+                error = "IsaacLabIdPass.IdOutput was not resolved; SegmentationId stays fail-closed";
+                return false;
+            }
+            if (view->segmentationSampleCount != 1)
+            {
+                error = AZStd::string::format(
+                    "A.17: refusing MSAA or non-1x segmentation readback (sample_count=%u)",
+                    view->segmentationSampleCount);
+                return false;
+            }
+            if (view->segmentationFormat != AZ::RHI::Format::R32_UINT)
+            {
+                error = AZStd::string::format(
+                    "A.17: refusing segmentation attachment format %s (expected R32_UINT, sample_count=1, no average resolve)",
+                    AZ::RHI::ToString(view->segmentationFormat));
+                return false;
+            }
+        }
         AZStd::vector<AZStd::string> hierarchy;
         AZStd::string slot;
         AZStd::string attPath;
@@ -3298,11 +3480,23 @@ namespace IsaacLabBridge::Host
                 slot = "__invalid_slot__";
             }
         }
+        else if (wantColor)
+        {
+            hierarchy = view->colorHierarchy;
+            slot = view->colorSlot;
+            attPath = view->colorAttachmentPath;
+        }
+        else if (wantDepth)
+        {
+            hierarchy = view->depthHierarchy;
+            slot = view->depthSlot;
+            attPath = view->depthAttachmentPath;
+        }
         else
         {
-            hierarchy = wantColor ? view->colorHierarchy : view->depthHierarchy;
-            slot = wantColor ? view->colorSlot : view->depthSlot;
-            attPath = wantColor ? view->colorAttachmentPath : view->depthAttachmentPath;
+            hierarchy = view->segmentationHierarchy;
+            slot = view->segmentationSlot;
+            attPath = view->segmentationAttachmentPath;
         }
         if (hierarchy.empty() || slot.empty())
         {

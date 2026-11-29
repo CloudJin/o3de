@@ -87,7 +87,8 @@ namespace IsaacLabBridge::Host
         enum class OffscreenAov : std::uint32_t
         {
             Color = 1u,
-            DepthLinear = 2u
+            DepthLinear = 2u,
+            SegmentationId = 4u
         };
 
         struct FramePin
@@ -189,6 +190,11 @@ namespace IsaacLabBridge::Host
         //! Native-only cached model descriptor. No legacy transport or provider component is activated.
         bool LoadMappedScene(const AZStd::string& descriptor, AZStd::string& error);
         bool GetMappedScene(AZStd::string& result, AZStd::string& error) const;
+        //! Runtime objectId / entityId table for the loaded mapped scene.
+        //! Joins to the Python baked stable-id table by (path, visual_index).
+        //! Does not invent labels and is not a UsdSemantics.LabelsAPI runtime.
+        //! Shader writes (object_id + 1); 0 remains the BACKGROUND/clear sentinel.
+        bool GetSegmentationIdTable(AZStd::string& result, AZStd::string& error) const;
 
         //! Read back only this host's swapchain into a new basename under explicit logPath.
         //! Completion is delivered by Atom on SystemTick; native ticks do not step the Lab solver.

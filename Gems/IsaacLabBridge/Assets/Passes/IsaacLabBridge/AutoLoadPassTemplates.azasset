@@ -1,0 +1,21 @@
+{
+    "Type": "JsonSerialization",
+    "Version": 1,
+    "ClassName": "AssetAliasesSourceData",
+    "ClassData": {
+        "AssetPaths": [
+            {
+                "Name": "IsaacLabIdPassTemplate",
+                "Path": "Passes/IsaacLabId.pass"
+            },
+            {
+                "Name": "IsaacLabMainPipeline",
+                "Path": "Passes/IsaacLabMainPipeline.pass"
+            },
+            {
+                "Name": "IsaacLabOffscreenRT",
+                "Path": "Passes/IsaacLabOffscreenRT.pass"
+            }
+        ]
+    }
+}
