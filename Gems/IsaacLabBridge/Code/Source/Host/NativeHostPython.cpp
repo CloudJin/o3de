@@ -406,6 +406,58 @@ namespace
         return dict;
     }
 
+
+    PyObject* SharedExportInfoToDict(const IsaacLabBridge::Host::NativeHost::SharedExportInfo& info)
+    {
+        PyObject* pin = PinToDict(info.pin);
+        if (pin == nullptr)
+        {
+            return nullptr;
+        }
+        PyObject* hierarchy = HierarchyToList(info.passHierarchy);
+        if (hierarchy == nullptr)
+        {
+            Py_DECREF(pin);
+            return nullptr;
+        }
+        const char* stateName = "idle";
+        switch (info.state)
+        {
+        case IsaacLabBridge::Host::NativeHost::OffscreenReadbackState::Pending:
+            stateName = "pending";
+            break;
+        case IsaacLabBridge::Host::NativeHost::OffscreenReadbackState::Success:
+            stateName = "success";
+            break;
+        case IsaacLabBridge::Host::NativeHost::OffscreenReadbackState::Failed:
+            stateName = "failed";
+            break;
+        case IsaacLabBridge::Host::NativeHost::OffscreenReadbackState::Discarded:
+            stateName = "discarded";
+            break;
+        default:
+            break;
+        }
+        return Py_BuildValue(
+            "{s:N,s:I,s:I,s:I,s:I,s:I,s:s,s:I,s:s,s:N,s:s,s:s,s:K,s:K,s:K,s:K}",
+            "pin", pin,
+            "width", info.width,
+            "height", info.height,
+            "bytes_per_row", info.bytesPerRow,
+            "channels", info.channels,
+            "sample_count", info.sampleCount,
+            "format_name", info.formatName.c_str(),
+            "aov", static_cast<unsigned>(info.aov),
+            "state", stateName,
+            "pass_hierarchy", hierarchy,
+            "slot_name", info.slotName.c_str(),
+            "attachment_path", info.attachmentPath.c_str(),
+            "byte_count", static_cast<unsigned long long>(info.byteCount),
+            "resource_handle", static_cast<unsigned long long>(info.resourceHandle),
+            "fence_handle", static_cast<unsigned long long>(info.fenceHandle),
+            "fence_value", static_cast<unsigned long long>(info.fenceValue));
+    }
+
     PyObject* HostThreadInfoToDict(const IsaacLabBridge::Host::NativeHost::HostThreadInfo& info)
     {
         return Py_BuildValue(
@@ -1025,6 +1077,92 @@ extern "C"
         return ReadbackInfoToDict(info);
     }
 
+
+    static PyObject* NativeSubmitOffscreenSharedExport(PyObject*, PyObject* args, PyObject* kwargs)
+    {
+        static const char* kwlist[] = { "view_id", "aovs", "pin", "pass_hierarchy", "slot_name", nullptr };
+        int viewId = 0;
+        unsigned aovs = 0;
+        PyObject* pinObj = Py_None;
+        PyObject* hierarchyObj = nullptr;
+        const char* slotName = nullptr;
+        if (!PyArg_ParseTupleAndKeywords(
+                args, kwargs, "iI|OOz:submit_offscreen_shared_export", const_cast<char**>(kwlist),
+                &viewId, &aovs, &pinObj, &hierarchyObj, &slotName))
+        {
+            return nullptr;
+        }
+        IsaacLabBridge::Host::NativeHost::FramePin pin{};
+        if (!ParseFramePin(pinObj, pin))
+        {
+            return nullptr;
+        }
+        AZStd::string error;
+        IsaacLabBridge::Host::NativeHost::OffscreenSubmitOverrides overrides;
+        IsaacLabBridge::Host::NativeHost::OffscreenSubmitOverrides* overridePtr = nullptr;
+        if (hierarchyObj && hierarchyObj != Py_None && slotName && slotName[0])
+        {
+            if (!PyList_Check(hierarchyObj))
+            {
+                return RaiseRuntime("pass_hierarchy must be a list of strings");
+            }
+            const Py_ssize_t n = PyList_Size(hierarchyObj);
+            for (Py_ssize_t i = 0; i < n; ++i)
+            {
+                PyObject* item = PyList_GetItem(hierarchyObj, i);
+                if (!PyUnicode_Check(item))
+                {
+                    return RaiseRuntime("pass_hierarchy must be a list of strings");
+                }
+                overrides.passHierarchy.push_back(PyUnicode_AsUTF8(item));
+            }
+            overrides.slotName = slotName;
+            overrides.hasSlotOverride = true;
+            overridePtr = &overrides;
+        }
+        std::uint64_t captureId = 0;
+        if (!IsaacLabBridge::Host::NativeHost::Instance().SubmitOffscreenSharedExport(
+                static_cast<std::int32_t>(viewId), aovs, pin, captureId, error, overridePtr))
+        {
+            return RaiseRuntime(error);
+        }
+        return PyLong_FromUnsignedLongLong(captureId);
+    }
+
+    static PyObject* NativePollOffscreenSharedExport(PyObject*, PyObject* args)
+    {
+        unsigned long long captureId = 0;
+        if (!PyArg_ParseTuple(args, "K:poll_offscreen_shared_export", &captureId))
+        {
+            return nullptr;
+        }
+        IsaacLabBridge::Host::NativeHost::OffscreenReadbackState state{};
+        IsaacLabBridge::Host::NativeHost::SharedExportInfo info{};
+        AZStd::string error;
+        if (!IsaacLabBridge::Host::NativeHost::Instance().PollOffscreenSharedExport(
+                static_cast<std::uint64_t>(captureId), state, info, error))
+        {
+            return RaiseRuntime(error);
+        }
+        return SharedExportInfoToDict(info);
+    }
+
+    static PyObject* NativeReleaseOffscreenSharedExport(PyObject*, PyObject* args)
+    {
+        unsigned long long captureId = 0;
+        if (!PyArg_ParseTuple(args, "K:release_offscreen_shared_export", &captureId))
+        {
+            return nullptr;
+        }
+        AZStd::string error;
+        if (!IsaacLabBridge::Host::NativeHost::Instance().ReleaseOffscreenSharedExport(
+                static_cast<std::uint64_t>(captureId), error))
+        {
+            return RaiseRuntime(error);
+        }
+        Py_RETURN_TRUE;
+    }
+
     static PyObject* NativeHostThreadInfo(PyObject*, PyObject*)
     {
         IsaacLabBridge::Host::NativeHost::HostThreadInfo info;
@@ -1283,6 +1421,12 @@ extern "C"
           "Create an offscreen MainPipelineRenderToTexture view on the existing singleton NativeHost. Does not start a second Host." },
         { "destroy_offscreen_view", NativeDestroyOffscreenView, METH_VARARGS,
           "Destroy an offscreen RTT view created by create_offscreen_view." },
+        { "submit_offscreen_shared_export", reinterpret_cast<PyCFunction>(NativeSubmitOffscreenSharedExport), METH_VARARGS | METH_KEYWORDS,
+            "submit a DX12 shared-handle export of one offscreen AOV (NVIDIA experimental, not default)" },
+        { "poll_offscreen_shared_export", NativePollOffscreenSharedExport, METH_VARARGS,
+            "poll a previously submitted DX12 shared-handle export" },
+        { "release_offscreen_shared_export", NativeReleaseOffscreenSharedExport, METH_VARARGS,
+            "release exported NT handles and the shareable DX12 buffer" },
         { "submit_offscreen_readback", reinterpret_cast<PyCFunction>(NativeSubmitOffscreenReadback), METH_VARARGS | METH_KEYWORDS,
           "Submit CapturePassAttachmentWithCallback for exactly one AOV (Color=1 or DepthLinear=2). Returns capture_id. Does not pump tick(). Optional slot_name/pass_hierarchy override is for fail-closed tests." },
         { "poll_offscreen_readback", NativePollOffscreenReadback, METH_VARARGS,

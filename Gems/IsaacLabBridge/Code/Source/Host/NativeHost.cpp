@@ -64,6 +64,7 @@
 #include <Atom/RPI.Public/Pass/MSAAResolvePass.h>
 #include <Atom/RPI.Public/Pass/Specific/MSAAResolveFullScreenPass.h>
 #include <Atom/RPI.Public/Pass/Specific/RenderToTexturePass.h>
+#include <Host/IsaacLabOffscreenRTPass.h>
 #include <Atom/RPI.Public/Pass/Specific/SwapChainPass.h>
 #include <Atom/RHI/Factory.h>
 #include <Atom/RHI/RHIUtils.h>
@@ -1714,6 +1715,7 @@ namespace IsaacLabBridge::Host
                 (typeNameStr.find("MSAAResolve") != AZStd::string::npos || typeNameStr.find("Resolve") != AZStd::string::npos);
             const bool isSwapChainRoot = azrtti_cast<const AZ::RPI::SwapChainPass*>(pass) != nullptr;
             const bool isRenderToTexture = azrtti_cast<const AZ::RPI::RenderToTexturePass*>(pass) != nullptr;
+            const bool isIsaacLabOffscreenRT = azrtti_cast<const IsaacLabOffscreenRTPass*>(pass) != nullptr;
 
             w.StartObject();
             w.Key("name"); w.String(SafeCStr(pass->GetName().GetCStr()));
@@ -1726,6 +1728,7 @@ namespace IsaacLabBridge::Host
             w.Key("is_resolve"); w.Bool(isResolve);
             w.Key("is_swapchain_root"); w.Bool(isSwapChainRoot);
             w.Key("is_render_to_texture"); w.Bool(isRenderToTexture);
+            w.Key("is_isaaclab_offscreen_rt"); w.Bool(isIsaacLabOffscreenRT);
 
             AZStd::vector<AZStd::string> hierarchy;
             const AZStd::string path(SafeCStr(pass->GetPathName().GetCStr()));
@@ -2432,6 +2435,12 @@ namespace IsaacLabBridge::Host
                 error = "PassSystem is unavailable; cannot load IsaacLab pass templates";
                 return false;
             }
+            // NativeHost does not load the IsaacLabBridge gem, so this PassClass
+            // must be registered here. Otherwise CreateRenderPipeline would fail
+            // to instantiate IsaacLabOffscreenRTPass and leave an empty root pass.
+            passSystem->AddPassCreator(
+                AZ::Name("IsaacLabOffscreenRTPass"),
+                &IsaacLabOffscreenRTPass::Create);
             if (!passSystem->LoadPassTemplateMappings(IsaacLabPassTemplateMapping))
             {
                 error = AZStd::string::format(
@@ -2516,13 +2525,20 @@ namespace IsaacLabBridge::Host
             return false;
         }
 
-        auto* renderToTexture = azrtti_cast<AZ::RPI::RenderToTexturePass*>(pipeline->GetRootPass().get());
-        if (!renderToTexture)
+        auto* rootPass = pipeline->GetRootPass().get();
+        if (auto* isaacOffscreen = azrtti_cast<IsaacLabOffscreenRTPass*>(rootPass))
         {
-            error = "root pass is not RenderToTexturePass; template must be a RenderToTexture pass";
+            isaacOffscreen->ResizeOutput(static_cast<uint32_t>(desc.width), static_cast<uint32_t>(desc.height));
+        }
+        else if (auto* renderToTexture = azrtti_cast<AZ::RPI::RenderToTexturePass*>(rootPass))
+        {
+            renderToTexture->ResizeOutput(static_cast<uint32_t>(desc.width), static_cast<uint32_t>(desc.height));
+        }
+        else
+        {
+            error = "root pass is not IsaacLabOffscreenRTPass or RenderToTexturePass";
             return false;
         }
-        renderToTexture->ResizeOutput(static_cast<uint32_t>(desc.width), static_cast<uint32_t>(desc.height));
 
         scene->AddRenderPipeline(pipeline);
 
@@ -3001,6 +3017,7 @@ namespace IsaacLabBridge::Host
             }
             WaitForOffscreenDrainLocked(lock, -1, 10000);
             m_offscreenCaptures.clear();
+            m_sharedExports.clear();
             m_offscreenViews.clear();
             m_offscreenViewsInUse = 0;
             // Rotate the lifetime so any late callback still holding the old shared_ptr observes invalid+new gen.
@@ -3074,8 +3091,9 @@ namespace IsaacLabBridge::Host
         const AZ::RPI::Pass* root = view.pipeline->GetRootPass().get();
         const AZ::RPI::PassAttachmentBinding* colorBinding = nullptr;
         const AZ::RPI::Pass* colorPass = FindPassWithSlot(root, "Output", &colorBinding);
-        // Prefer the RenderToTexture root Output, not a nested child Output.
-        if (azrtti_cast<const AZ::RPI::RenderToTexturePass*>(root))
+        // Prefer the offscreen root Output, not a nested child Output.
+        if (azrtti_cast<const AZ::RPI::RenderToTexturePass*>(root) ||
+            azrtti_cast<const IsaacLabOffscreenRTPass*>(root))
         {
             if (const auto* rootBinding = [&]() -> const AZ::RPI::PassAttachmentBinding* {
                     for (const auto& binding : root->GetAttachmentBindings())

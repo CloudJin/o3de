@@ -314,8 +314,13 @@ if(WIN32)
         )
     endforeach()
 
-    target_link_libraries(${_host_target} PRIVATE "${_isaaclab_python_lib}")
-    target_include_directories(${_host_target} PRIVATE "${_isaaclab_python_include}")
+    target_link_libraries(${_host_target} PRIVATE "${_isaaclab_python_lib}" d3d12.lib dxgi.lib 3rdParty::d3dx12 Gem::Amd_DX12MA)
+    target_include_directories(${_host_target} PRIVATE
+        "${_isaaclab_python_include}"
+        "${CMAKE_CURRENT_SOURCE_DIR}/../../Atom/RHI/DX12/Code/Source"
+        "${CMAKE_CURRENT_SOURCE_DIR}/../../Atom/RHI/DX12/Code/Source/Platform/Windows"
+        "${CMAKE_CURRENT_SOURCE_DIR}/../../Atom/RHI/DX12/Code/Include"
+    )
     # The extension must import python312.dll (Lab 3.12), never the engine python310.dll.
     target_compile_definitions(${_host_target} PRIVATE ISAACLAB_O3DE_NATIVE_HOST=1)
 endif()

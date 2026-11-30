@@ -248,6 +248,45 @@ namespace IsaacLabBridge::Host
         bool CopyOffscreenReadback(
             std::uint64_t captureId, void* dst, size_t dstBytes, ReadbackInfo& info, AZStd::string& error);
 
+        //! NVIDIA experimental path: blit an Atom attachment into a DX12 shared buffer and
+        //! export NT handles. Not a product default and not attachment-resident zero-copy.
+        struct SharedExportInfo
+        {
+            FramePin pin;
+            std::uint32_t width = 0;
+            std::uint32_t height = 0;
+            std::uint32_t bytesPerRow = 0;
+            std::uint32_t channels = 0;
+            std::uint32_t sampleCount = 0;
+            AZ::RHI::Format format = AZ::RHI::Format::Unknown;
+            OffscreenAov aov = OffscreenAov::Color;
+            OffscreenReadbackState state = OffscreenReadbackState::Idle;
+            AZStd::string formatName;
+            AZStd::vector<AZStd::string> passHierarchy;
+            AZStd::string slotName;
+            AZStd::string attachmentPath;
+            size_t byteCount = 0;
+            std::uint64_t resourceHandle = 0;
+            std::uint64_t fenceHandle = 0;
+            std::uint64_t fenceValue = 0;
+        };
+
+        bool SubmitOffscreenSharedExport(
+            std::int32_t viewId,
+            std::uint32_t aovs,
+            const FramePin& pin,
+            std::uint64_t& captureId,
+            AZStd::string& error,
+            const OffscreenSubmitOverrides* overrides = nullptr);
+
+        bool PollOffscreenSharedExport(
+            std::uint64_t captureId,
+            OffscreenReadbackState& state,
+            SharedExportInfo& info,
+            AZStd::string& error);
+
+        bool ReleaseOffscreenSharedExport(std::uint64_t captureId, AZStd::string& error);
+
         //! Test / diagnostics: host tick thread, last callback thread, capture ids, discard counters.
         bool GetHostThreadInfo(HostThreadInfo& info, AZStd::string& error) const;
 
@@ -390,6 +429,9 @@ namespace IsaacLabBridge::Host
         void BeginOutstandingCallbackLocked();
         void EndOutstandingCallbackLocked();
 
+        struct OffscreenSharedExportState;
+        void ReleaseAllSharedExports();
+
         bool m_open = false;
         bool m_createWindowRequested = true;
         bool m_levelRequested = false;
@@ -440,6 +482,7 @@ namespace IsaacLabBridge::Host
 
         AZStd::unordered_map<std::int32_t, AZStd::shared_ptr<OffscreenViewState>> m_offscreenViews;
         AZStd::unordered_map<std::uint64_t, AZStd::shared_ptr<OffscreenCaptureState>> m_offscreenCaptures;
+        AZStd::unordered_map<std::uint64_t, AZStd::shared_ptr<OffscreenSharedExportState>> m_sharedExports;
         mutable AZStd::mutex m_offscreenMutex;
         AZStd::condition_variable m_offscreenCv;
         AZStd::shared_ptr<OffscreenLifetime> m_offscreenLifetime;
