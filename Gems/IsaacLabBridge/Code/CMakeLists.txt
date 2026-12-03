@@ -314,6 +314,19 @@ if(WIN32)
         )
     endforeach()
 
+    # Build-time gate: bin/host_profile holds frozen release runtime DLLs.
+    # Do not link Configuration=profile/debug into that folder. This command
+    # does not copy or modify DLLs. It fails before compile/link if mismatched.
+    set(_nh_gate "${CMAKE_CURRENT_SOURCE_DIR}/nativehost_outdir_cfg_gate.cmake")
+    add_custom_command(TARGET ${_host_target} PRE_BUILD
+        COMMAND ${CMAKE_COMMAND}
+            -DNH_CONFIGURATION=$<CONFIG>
+            -DNH_OUTDIR=$<TARGET_FILE_DIR:${_host_target}>
+            -DNH_BUILD_ROOT=${CMAKE_BINARY_DIR}
+            -P "${_nh_gate}"
+        COMMENT "NativeHost: verify Configuration matches OutDir runtime DLLs (host_profile requires release)"
+        VERBATIM
+    )
     target_link_libraries(${_host_target} PRIVATE "${_isaaclab_python_lib}" d3d12.lib dxgi.lib 3rdParty::d3dx12 Gem::Amd_DX12MA)
     target_include_directories(${_host_target} PRIVATE
         "${_isaaclab_python_include}"
