@@ -8,20 +8,26 @@
 
 #include <Host/NativeHost.h>
 #include <chrono>
+#include <cctype>
 
 #include <Atom/RPI.Public/Model/Model.h>
 #include <Atom/RPI.Public/Scene.h>
 #include <Atom/Feature/Mesh/MeshFeatureProcessorInterface.h>
 #include <Atom/RPI.Reflect/Model/ModelAsset.h>
+#include <AtomLyIntegration/CommonFeatures/Material/MaterialComponentBus.h>
+#include <AtomLyIntegration/CommonFeatures/Material/MaterialComponentConstants.h>
 #include <AtomLyIntegration/CommonFeatures/Mesh/MeshComponentBus.h>
 #include <AtomLyIntegration/CommonFeatures/Mesh/MeshComponentConstants.h>
 #include <AtomLyIntegration/CommonFeatures/Mesh/MeshHandleStateBus.h>
+#include <IsaacLabBridge/RobotStateMapper.h>
 #include <AzCore/Asset/AssetManagerBus.h>
 #include <AzCore/Component/ComponentApplicationBus.h>
 #include <AzCore/Component/NonUniformScaleBus.h>
 #include <AzCore/JSON/document.h>
 #include <AzCore/JSON/stringbuffer.h>
 #include <AzCore/JSON/writer.h>
+#include <AzCore/std/any.h>
+#include <AzCore/Name/Name.h>
 #include <AzCore/std/containers/unordered_set.h>
 #include <AzFramework/Components/NonUniformScaleComponent.h>
 
@@ -38,6 +44,7 @@
 #include <AzCore/Math/Quaternion.h>
 #include <AzCore/Math/Transform.h>
 #include <AzCore/Math/Vector3.h>
+#include <AzCore/Math/Color.h>
 #include <AzCore/Math/MathUtils.h>
 #include <AzCore/Math/Matrix3x3.h>
 #include <AzCore/Math/Matrix3x4.h>
@@ -741,6 +748,7 @@ namespace IsaacLabBridge::Host
             float quaternion[4]{ 0, 0, 0, 1 };
             float scale[3]{ 1, 1, 1 };
             AZ::Data::AssetId assetId;
+            AZStd::vector<IsaacLabBridge::MaterialOverrideSpec> materials;
         };
         struct NativeObjectSpec
         {
@@ -790,6 +798,91 @@ namespace IsaacLabBridge::Host
                 {
                     return false;
                 }
+            }
+            return true;
+        }
+
+
+        bool ReadUnitScalar(const rapidjson::Value& object, const char* key, bool& has, float& value)
+        {
+            if (!object.HasMember(key))
+            {
+                return true;
+            }
+            const auto& number = object[key];
+            if (!number.IsNumber())
+            {
+                return false;
+            }
+            const float parsed = number.GetFloat();
+            if (!std::isfinite(parsed) || parsed < 0.0f || parsed > 1.0f)
+            {
+                return false;
+            }
+            has = true;
+            value = parsed;
+            return true;
+        }
+
+        bool ReadUnitRgb(const rapidjson::Value& object, const char* key, bool& has, float (&rgb)[3])
+        {
+            if (!object.HasMember(key))
+            {
+                return true;
+            }
+            const auto& array = object[key];
+            if (!array.IsArray() || array.Size() != 3)
+            {
+                return false;
+            }
+            for (size_t i = 0; i < 3; ++i)
+            {
+                if (!array[static_cast<rapidjson::SizeType>(i)].IsNumber())
+                {
+                    return false;
+                }
+                rgb[i] = array[static_cast<rapidjson::SizeType>(i)].GetFloat();
+                if (!std::isfinite(rgb[i]) || rgb[i] < 0.0f || rgb[i] > 1.0f)
+                {
+                    return false;
+                }
+            }
+            has = true;
+            return true;
+        }
+
+        bool ParseMaterialOverrides(const rapidjson::Value& visualValue, AZStd::vector<IsaacLabBridge::MaterialOverrideSpec>& materials)
+        {
+            if (!visualValue.HasMember("materials"))
+            {
+                return true;
+            }
+            const auto& array = visualValue["materials"];
+            if (!array.IsArray() || array.Size() > 32)
+            {
+                return false;
+            }
+            AZStd::unordered_set<AZStd::string> slots;
+            for (const auto& item : array.GetArray())
+            {
+                if (!OnlyMembers(item, { "slot", "base_color", "roughness", "metallic" }) ||
+                    !item.HasMember("slot") || !item["slot"].IsString())
+                {
+                    return false;
+                }
+                IsaacLabBridge::MaterialOverrideSpec override;
+                override.slot.assign(item["slot"].GetString(), item["slot"].GetStringLength());
+                if (override.slot.empty() || override.slot.size() > 256 || !slots.insert(override.slot).second)
+                {
+                    return false;
+                }
+                if (!ReadUnitRgb(item, "base_color", override.hasBaseColor, override.baseColor) ||
+                    !ReadUnitScalar(item, "roughness", override.hasRoughness, override.roughness) ||
+                    !ReadUnitScalar(item, "metallic", override.hasMetallic, override.metallic))
+                {
+                    return false;
+                }
+                materials.push_back(AZStd::move(override));
             }
             return true;
         }
@@ -860,7 +953,7 @@ namespace IsaacLabBridge::Host
                 }
                 for (const auto& visualValue : value["visuals"].GetArray())
                 {
-                    if (!OnlyMembers(visualValue, { "product", "position", "quaternion", "scale" }) ||
+                    if (!OnlyMembers(visualValue, { "product", "position", "quaternion", "scale", "materials" }) ||
                         !visualValue.HasMember("product") || !visualValue["product"].IsString())
                     {
                         return false;
@@ -876,6 +969,10 @@ namespace IsaacLabBridge::Host
                         visual.quaternion[2] * visual.quaternion[2] + visual.quaternion[3] * visual.quaternion[3];
                     if (!std::isfinite(norm) || std::fabs(norm - 1.0f) > NativeHost::QuatNormTolerance ||
                         visual.scale[0] <= 0 || visual.scale[1] <= 0 || visual.scale[2] <= 0)
+                    {
+                        return false;
+                    }
+                    if (!ParseMaterialOverrides(visualValue, visual.materials))
                     {
                         return false;
                     }
@@ -948,12 +1045,13 @@ namespace IsaacLabBridge::Host
                     DestroyProbeEntities();
                     return false;
                 }
-                object.visuals.push_back(MappedVisual{ entity->GetId(), visual.product });
+                object.visuals.push_back(MappedVisual{ entity->GetId(), visual.product, visual.materials });
                 if (entity->CreateComponent<AzFramework::TransformComponent>() == nullptr ||
                     entity->CreateComponent<AzFramework::NonUniformScaleComponent>() == nullptr ||
-                    entity->CreateComponent(AZ::Render::MeshComponentTypeId) == nullptr)
+                    entity->CreateComponent(AZ::Render::MeshComponentTypeId) == nullptr ||
+                    entity->CreateComponent(AZ::Render::MaterialComponentTypeId) == nullptr)
                 {
-                    error = "Could not add native visual transform/scale/mesh components.";
+                    error = "Could not add native visual transform/scale/mesh/material components.";
                     DestroyProbeEntities();
                     return false;
                 }
@@ -987,6 +1085,218 @@ namespace IsaacLabBridge::Host
         {
             DestroyProbeEntities();
             return false;
+        }
+        if (!ApplyMappedMaterials(error))
+        {
+            DestroyProbeEntities();
+            return false;
+        }
+        return true;
+    }
+
+    namespace
+    {
+        // Phase 1 StandardPBR property names, copied byte-for-byte from
+        // RobotStateMapper.cpp. Do not call the TCP soft-fail material applier.
+        // Values written here are already pre-multiplied and clamped by the
+        // Python payload; this path must not invent a second multiply, and must
+        // not rewrite a missing roughness/metallic field to 0.5. Cartpole has
+        // no roughness/metallic mapping entries, so those properties fall
+        // through to StandardPBR type defaults 1.0 / 0.0.
+        constexpr const char* BaseColorProperty = "baseColor.color";
+        constexpr const char* RoughnessProperty = "roughness.factor";
+        constexpr const char* MetallicProperty = "metallic.factor";
+
+        AZStd::string SanitizedLabel(const AZStd::string& label)
+        {
+            AZStd::string result;
+            result.reserve(label.size());
+            for (const char character : label)
+            {
+                const bool isAlnum = (character >= 'a' && character <= 'z') || (character >= 'A' && character <= 'Z') ||
+                    (character >= '0' && character <= '9');
+                result.push_back(isAlnum ? static_cast<char>(tolower(static_cast<unsigned char>(character))) : '_');
+            }
+            return result;
+        }
+
+        void CollectModelWideSlotLabels(
+            const AZ::EntityId& entityId,
+            AZStd::vector<AZStd::pair<AZ::Render::MaterialAssignmentId, AZStd::string>>& slotLabels)
+        {
+            AZ::Render::MaterialAssignmentLabelMap labels;
+            AZ::Render::MaterialConsumerRequestBus::EventResult(
+                labels, entityId, &AZ::Render::MaterialConsumerRequestBus::Events::GetMaterialLabels);
+            for (const auto& label : labels)
+            {
+                // Model-wide slot ids only: one override covers every LOD of that slot. Same test as
+                // MaterialAssignmentId::IsSlotIdOnly, spelled out on the public members because that
+                // function lives in the CommonFeatures static library this gem does not link.
+                if (label.first.m_lodIndex == AZ::Render::MaterialAssignmentId::NonLodIndex &&
+                    label.first.m_materialSlotStableId != AZ::RPI::ModelMaterialSlot::InvalidStableId)
+                {
+                    slotLabels.emplace_back(label.first, label.second);
+                }
+            }
+        }
+
+        const AZ::Render::MaterialAssignmentId* MatchMaterialSlot(
+            const AZStd::vector<AZStd::pair<AZ::Render::MaterialAssignmentId, AZStd::string>>& slotLabels,
+            const IsaacLabBridge::MaterialOverrideSpec& material,
+            const AZStd::vector<IsaacLabBridge::MaterialOverrideSpec>& overrides)
+        {
+            // Exact glTF material name first; then the sanitized form; then, for a single-slot
+            // model with a single override, the only slot there is.
+            const AZ::Render::MaterialAssignmentId* slotId = nullptr;
+            for (const auto& slot : slotLabels)
+            {
+                if (slot.second == material.slot)
+                {
+                    slotId = &slot.first;
+                    break;
+                }
+            }
+            if (slotId == nullptr)
+            {
+                const AZStd::string wanted = SanitizedLabel(material.slot);
+                for (const auto& slot : slotLabels)
+                {
+                    if (SanitizedLabel(slot.second) == wanted)
+                    {
+                        slotId = &slot.first;
+                        break;
+                    }
+                }
+            }
+            if (slotId == nullptr && slotLabels.size() == 1 && overrides.size() == 1)
+            {
+                slotId = &slotLabels.front().first;
+            }
+            return slotId;
+        }
+
+        bool SetMaterialPropertyValue(
+            const AZ::EntityId& entityId,
+            const AZ::Render::MaterialAssignmentId& slotId,
+            const char* propertyName,
+            const AZStd::any& value,
+            AZStd::string& error)
+        {
+            if (AZ::Render::MaterialComponentRequestBus::FindFirstHandler(entityId) == nullptr)
+            {
+                error = AZStd::string::format(
+                    "MaterialComponent is missing on the mapped visual; cannot write %s.", propertyName);
+                return false;
+            }
+            AZ::Render::MaterialComponentRequestBus::Event(
+                entityId,
+                &AZ::Render::MaterialComponentRequestBus::Events::SetPropertyValue,
+                slotId,
+                AZStd::string(propertyName),
+                value);
+            AZStd::any written;
+            AZ::Render::MaterialComponentRequestBus::EventResult(
+                written,
+                entityId,
+                &AZ::Render::MaterialComponentRequestBus::Events::GetPropertyValue,
+                slotId,
+                AZStd::string(propertyName));
+            if (written.empty())
+            {
+                error = AZStd::string::format(
+                    "SetPropertyValue failed for %s; the property value is empty after the write.", propertyName);
+                return false;
+            }
+            return true;
+        }
+
+        bool PropertyIsOverridden(const AZ::Render::MaterialPropertyOverrideMap& values, const char* propertyName)
+        {
+            return values.find(AZ::Name(propertyName)) != values.end();
+        }
+    }
+
+    bool NativeHost::ApplyMappedMaterials(AZStd::string& error)
+    {
+        for (const auto& object : m_mappedObjects)
+        {
+            for (size_t visualIndex = 0; visualIndex < object.visuals.size(); ++visualIndex)
+            {
+                const MappedVisual& visual = object.visuals[visualIndex];
+                if (visual.materials.empty())
+                {
+                    // No mapping fields were requested. Leave asset defaults in place.
+                    // Cartpole has no roughness/metallic mapping entries; those
+                    // properties fall through to StandardPBR type defaults 1.0 / 0.0.
+                    continue;
+                }
+                AZStd::vector<AZStd::pair<AZ::Render::MaterialAssignmentId, AZStd::string>> slotLabels;
+                bool haveLabels = false;
+                for (unsigned tick = 0; tick < ReadyTickLimit; ++tick)
+                {
+                    slotLabels.clear();
+                    CollectModelWideSlotLabels(visual.entityId, slotLabels);
+                    if (!slotLabels.empty())
+                    {
+                        haveLabels = true;
+                        break;
+                    }
+                    if (!Tick(error))
+                    {
+                        return false;
+                    }
+                }
+                if (!haveLabels)
+                {
+                    error = AZStd::string::format(
+                        "Mapped visual '%s/visual_%zu' still has no material labels after the bounded ReadyTickLimit wait; refusing to skip overrides.",
+                        object.path.c_str(), visualIndex);
+                    return false;
+                }
+                for (const IsaacLabBridge::MaterialOverrideSpec& material : visual.materials)
+                {
+                    const AZ::Render::MaterialAssignmentId* slotId =
+                        MatchMaterialSlot(slotLabels, material, visual.materials);
+                    if (slotId == nullptr)
+                    {
+                        error = AZStd::string::format(
+                            "Mapped visual '%s/visual_%zu' has no material slot '%s'; refusing to skip the unmatched override.",
+                            object.path.c_str(), visualIndex, material.slot.c_str());
+                        return false;
+                    }
+                    if (material.hasBaseColor)
+                    {
+                        // Python payload is already pre-multiplied and clamped. Do not multiply again.
+                        if (!SetMaterialPropertyValue(
+                                visual.entityId,
+                                *slotId,
+                                BaseColorProperty,
+                                AZStd::any(AZ::Color(
+                                    material.baseColor[0], material.baseColor[1], material.baseColor[2], 1.0f)),
+                                error))
+                        {
+                            return false;
+                        }
+                    }
+                    if (material.hasRoughness)
+                    {
+                        if (!SetMaterialPropertyValue(
+                                visual.entityId, *slotId, RoughnessProperty, AZStd::any(material.roughness), error))
+                        {
+                            return false;
+                        }
+                    }
+                    if (material.hasMetallic)
+                    {
+                        if (!SetMaterialPropertyValue(
+                                visual.entityId, *slotId, MetallicProperty, AZStd::any(material.metallic), error))
+                        {
+                            return false;
+                        }
+                    }
+                    // Missing has* fields are not written. Never write a 0.5 stand-in.
+                }
+            }
         }
         return true;
     }
@@ -1064,6 +1374,252 @@ namespace IsaacLabBridge::Host
         writer.EndArray();
         writer.EndObject();
         result.assign(buffer.GetString(), buffer.GetSize());
+        return true;
+    }
+
+    bool NativeHost::GetMappedMaterials(AZStd::string& result, AZStd::string& error) const
+    {
+        if (!m_open || !s_app)
+        {
+            error = "NativeHost is not open.";
+            return false;
+        }
+        if (!m_sceneLoaded || m_mappedObjects.empty() || !EnsureBoundGenerationReady(error))
+        {
+            if (error.empty())
+            {
+                error = "No native mapped scene is loaded.";
+            }
+            return false;
+        }
+
+        auto readColor = [](const AZStd::any& value, float out[4], bool* ok) {
+            *ok = false;
+            if (value.empty())
+            {
+                return;
+            }
+            if (value.is<AZ::Color>())
+            {
+                const auto color = AZStd::any_cast<AZ::Color>(value);
+                out[0] = color.GetR();
+                out[1] = color.GetG();
+                out[2] = color.GetB();
+                out[3] = color.GetA();
+                *ok = true;
+                return;
+            }
+        };
+        auto readScalar = [](const AZStd::any& value, float& out, bool* ok) {
+            *ok = false;
+            if (value.empty())
+            {
+                return;
+            }
+            if (value.is<float>())
+            {
+                out = AZStd::any_cast<float>(value);
+                *ok = true;
+                return;
+            }
+            if (value.is<double>())
+            {
+                out = static_cast<float>(AZStd::any_cast<double>(value));
+                *ok = true;
+            }
+        };
+
+        rapidjson::StringBuffer buffer;
+        rapidjson::Writer<rapidjson::StringBuffer> writer(buffer);
+        writer.StartObject();
+        writer.Key("generation"); writer.Uint(m_boundGeneration);
+        writer.Key("source"); writer.String("native_mapped_materials");
+        writer.Key("visuals"); writer.StartArray();
+        bool wroteVisual = false;
+        for (const auto& object : m_mappedObjects)
+        {
+            for (size_t visualIndex = 0; visualIndex < object.visuals.size(); ++visualIndex)
+            {
+                const MappedVisual& visual = object.visuals[visualIndex];
+                AZStd::vector<AZStd::pair<AZ::Render::MaterialAssignmentId, AZStd::string>> slotLabels;
+                CollectModelWideSlotLabels(visual.entityId, slotLabels);
+                bool requestedAny = false;
+                for (const auto& material : visual.materials)
+                {
+                    if (material.hasBaseColor || material.hasRoughness || material.hasMetallic)
+                    {
+                        requestedAny = true;
+                        break;
+                    }
+                }
+                if (requestedAny && slotLabels.empty())
+                {
+                    error = AZStd::string::format(
+                        "GetMappedMaterials: mapped visual '%s/visual_%zu' has requested overrides but no material labels.",
+                        object.path.c_str(), visualIndex);
+                    return false;
+                }
+                writer.StartObject();
+                writer.Key("path"); writer.String(object.path.c_str());
+                writer.Key("visual_index"); writer.Uint64(static_cast<AZ::u64>(visualIndex));
+                writer.Key("entity_id"); writer.Uint64(static_cast<AZ::u64>(visual.entityId));
+                writer.Key("product"); writer.String(visual.product.c_str());
+                writer.Key("slots"); writer.StartArray();
+                for (const auto& slot : slotLabels)
+                {
+                    bool slotHasOverrides = false;
+                    AZ::Render::MaterialComponentRequestBus::EventResult(
+                        slotHasOverrides,
+                        visual.entityId,
+                        &AZ::Render::MaterialComponentRequestBus::Events::HasPropertiesOverridden,
+                        slot.first);
+                    AZ::Render::MaterialPropertyOverrideMap overrideMap;
+                    AZ::Render::MaterialComponentRequestBus::EventResult(
+                        overrideMap,
+                        visual.entityId,
+                        &AZ::Render::MaterialComponentRequestBus::Events::GetPropertyValues,
+                        slot.first);
+                    (void)slotHasOverrides; // Per-property flags come from the override map, not this slot-wide bit.
+                    const IsaacLabBridge::MaterialOverrideSpec* requested = nullptr;
+                    for (const auto& material : visual.materials)
+                    {
+                        const AZ::Render::MaterialAssignmentId* matched =
+                            MatchMaterialSlot(slotLabels, material, visual.materials);
+                        if (matched != nullptr &&
+                            matched->m_lodIndex == slot.first.m_lodIndex &&
+                            matched->m_materialSlotStableId == slot.first.m_materialSlotStableId)
+                        {
+                            requested = &material;
+                            break;
+                        }
+                    }
+                    const bool baseRequested = requested && requested->hasBaseColor;
+                    const bool roughRequested = requested && requested->hasRoughness;
+                    const bool metalRequested = requested && requested->hasMetallic;
+                    const bool baseOverridden = PropertyIsOverridden(overrideMap, BaseColorProperty);
+                    const bool roughOverridden = PropertyIsOverridden(overrideMap, RoughnessProperty);
+                    const bool metalOverridden = PropertyIsOverridden(overrideMap, MetallicProperty);
+
+                    auto getValue = [&](const char* propertyName, AZStd::any& value)
+                    {
+                        value.clear();
+                        AZ::Render::MaterialComponentRequestBus::EventResult(
+                            value,
+                            visual.entityId,
+                            &AZ::Render::MaterialComponentRequestBus::Events::GetPropertyValue,
+                            slot.first,
+                            AZStd::string(propertyName));
+                    };
+
+                    AZStd::any baseValue;
+                    getValue(BaseColorProperty, baseValue);
+                    if ((baseRequested || baseOverridden) && baseValue.empty())
+                    {
+                        error = AZStd::string::format(
+                            "GetMappedMaterials: requested or overridden baseColor.color on '%s/visual_%zu' slot '%s' could not be read.",
+                            object.path.c_str(), visualIndex, slot.second.c_str());
+                        return false;
+                    }
+                    float color[4]{ 0, 0, 0, 1 };
+                    bool colorOk = false;
+                    readColor(baseValue, color, &colorOk);
+                    if ((baseRequested || baseOverridden) && !colorOk)
+                    {
+                        error = AZStd::string::format(
+                            "GetMappedMaterials: requested or overridden baseColor.color on '%s/visual_%zu' slot '%s' is not a Color.",
+                            object.path.c_str(), visualIndex, slot.second.c_str());
+                        return false;
+                    }
+
+                    AZStd::any roughValue;
+                    getValue(RoughnessProperty, roughValue);
+                    float roughness = 0.0f;
+                    bool roughOk = false;
+                    readScalar(roughValue, roughness, &roughOk);
+                    if (roughRequested && !roughOk)
+                    {
+                        error = AZStd::string::format(
+                            "GetMappedMaterials: requested roughness.factor on '%s/visual_%zu' slot '%s' could not be read.",
+                            object.path.c_str(), visualIndex, slot.second.c_str());
+                        return false;
+                    }
+
+                    AZStd::any metalValue;
+                    getValue(MetallicProperty, metalValue);
+                    float metallic = 0.0f;
+                    bool metalOk = false;
+                    readScalar(metalValue, metallic, &metalOk);
+                    if (metalRequested && !metalOk)
+                    {
+                        error = AZStd::string::format(
+                            "GetMappedMaterials: requested metallic.factor on '%s/visual_%zu' slot '%s' could not be read.",
+                            object.path.c_str(), visualIndex, slot.second.c_str());
+                        return false;
+                    }
+
+                    writer.StartObject();
+                    writer.Key("slot"); writer.String(slot.second.c_str());
+                    writer.Key("overridden"); writer.StartObject();
+                    writer.Key(BaseColorProperty); writer.Bool(baseOverridden);
+                    writer.Key(RoughnessProperty); writer.Bool(roughOverridden);
+                    writer.Key(MetallicProperty); writer.Bool(metalOverridden);
+                    writer.EndObject();
+                    writer.Key(BaseColorProperty);
+                    if (colorOk)
+                    {
+                        writer.StartArray();
+                        writer.Double(static_cast<double>(color[0]));
+                        writer.Double(static_cast<double>(color[1]));
+                        writer.Double(static_cast<double>(color[2]));
+                        writer.Double(static_cast<double>(color[3]));
+                        writer.EndArray();
+                    }
+                    else
+                    {
+                        writer.Null();
+                    }
+                    writer.Key(RoughnessProperty);
+                    if (roughOk)
+                    {
+                        writer.Double(static_cast<double>(roughness));
+                    }
+                    else
+                    {
+                        // overridden=false and asset default unreadable: null is allowed for this field only.
+                        // Recorded as 【未读到资产默认】 in the Phase 1 D status, not as success for a requested write.
+                        writer.Null();
+                    }
+                    writer.Key(MetallicProperty);
+                    if (metalOk)
+                    {
+                        writer.Double(static_cast<double>(metallic));
+                    }
+                    else
+                    {
+                        // 【未读到资产默认】 allowed only when metallic was not requested/overridden.
+                        writer.Null();
+                    }
+                    writer.EndObject();
+                }
+                writer.EndArray();
+                writer.EndObject();
+                wroteVisual = true;
+            }
+        }
+        writer.EndArray();
+        writer.EndObject();
+        if (!wroteVisual)
+        {
+            error = "No native mapped scene is loaded.";
+            return false;
+        }
+        result.assign(buffer.GetString(), buffer.GetSize());
+        if (result.empty() || result == "{}")
+        {
+            error = "GetMappedMaterials refused to return an empty JSON object as success.";
+            result.clear();
+            return false;
+        }
         return true;
     }
 

@@ -20,6 +20,7 @@
 #include <AzCore/std/smart_ptr/unique_ptr.h>
 #include <AzCore/std/string/string.h>
 #include <AzFramework/Spawnable/RootSpawnableInterface.h>
+#include <IsaacLabBridge/RobotStateMapper.h>
 
 #include <cstdint>
 
@@ -190,6 +191,7 @@ namespace IsaacLabBridge::Host
         //! Native-only cached model descriptor. No legacy transport or provider component is activated.
         bool LoadMappedScene(const AZStd::string& descriptor, AZStd::string& error);
         bool GetMappedScene(AZStd::string& result, AZStd::string& error) const;
+        bool GetMappedMaterials(AZStd::string& result, AZStd::string& error) const;
         //! Runtime objectId / entityId table for the loaded mapped scene.
         //! Joins to the Python baked stable-id table by (path, visual_index).
         //! Does not invent labels and is not a UsdSemantics.LabelsAPI runtime.
@@ -412,6 +414,7 @@ namespace IsaacLabBridge::Host
         void ClearPending();
         bool WaitForFinalGenerationReady(AZStd::string& error);
         bool EnsureBoundGenerationReady(AZStd::string& error) const;
+        bool ApplyMappedMaterials(AZStd::string& error);
         bool ApplyPendingTransforms(AZStd::string& error);
 
         struct OffscreenViewState;
@@ -451,6 +454,7 @@ namespace IsaacLabBridge::Host
         {
             AZ::EntityId entityId;
             AZStd::string product;
+            AZStd::vector<IsaacLabBridge::MaterialOverrideSpec> materials;
         };
         struct MappedObject
         {

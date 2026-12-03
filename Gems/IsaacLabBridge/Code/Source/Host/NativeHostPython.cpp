@@ -720,6 +720,17 @@ extern "C"
         return PyUnicode_FromStringAndSize(result.data(), static_cast<Py_ssize_t>(result.size()));
     }
 
+    static PyObject* NativeGetMappedMaterials(PyObject*, PyObject*)
+    {
+        AZStd::string result;
+        AZStd::string error;
+        if (!IsaacLabBridge::Host::NativeHost::Instance().GetMappedMaterials(result, error))
+        {
+            return RaiseRuntime(error);
+        }
+        return PyUnicode_FromStringAndSize(result.data(), static_cast<Py_ssize_t>(result.size()));
+    }
+
     static PyObject* NativeGetSegmentationIdTable(PyObject*, PyObject*)
     {
         AZStd::string result;
@@ -1386,6 +1397,8 @@ extern "C"
           "Load a native-only provider-path/cached-model descriptor; return the bound generation." },
         { "get_mapped_scene", NativeGetMappedScene, METH_NOARGS,
           "Return JSON of actual mapped owner/visual entity IDs and model readiness." },
+        { "get_mapped_materials", NativeGetMappedMaterials, METH_NOARGS,
+          "Return JSON material property readback for the loaded mapped scene." },
         { "get_segmentation_id_table", NativeGetSegmentationIdTable, METH_NOARGS,
           "Return JSON joining mapped (path, visual_index) to runtime object_id / written_id. Not LabelsAPI." },
         { "create", reinterpret_cast<PyCFunction>(NativeCreate), METH_VARARGS | METH_KEYWORDS,
