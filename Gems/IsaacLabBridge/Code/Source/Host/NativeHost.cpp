@@ -1630,7 +1630,8 @@ namespace IsaacLabBridge::Host
                 bool requestedAny = false;
                 for (const auto& material : visual.materials)
                 {
-                    if (material.hasBaseColor || material.hasRoughness || material.hasMetallic)
+                    if (material.hasBaseColor || material.hasRoughness || material.hasMetallic ||
+                        material.hasBaseColorTexture || material.hasRoughnessTexture)
                     {
                         requestedAny = true;
                         break;
@@ -1680,9 +1681,15 @@ namespace IsaacLabBridge::Host
                     const bool baseRequested = requested && requested->hasBaseColor;
                     const bool roughRequested = requested && requested->hasRoughness;
                     const bool metalRequested = requested && requested->hasMetallic;
+                    const bool baseTexRequested = requested && requested->hasBaseColorTexture;
+                    const bool roughTexRequested = requested && requested->hasRoughnessTexture;
                     const bool baseOverridden = PropertyIsOverridden(overrideMap, BaseColorProperty);
                     const bool roughOverridden = PropertyIsOverridden(overrideMap, RoughnessProperty);
                     const bool metalOverridden = PropertyIsOverridden(overrideMap, MetallicProperty);
+                    const bool baseTexMapOverridden = PropertyIsOverridden(overrideMap, BaseColorTextureMapProperty);
+                    const bool baseUseTexOverridden = PropertyIsOverridden(overrideMap, BaseColorUseTextureProperty);
+                    const bool roughTexMapOverridden = PropertyIsOverridden(overrideMap, RoughnessTextureMapProperty);
+                    const bool roughUseTexOverridden = PropertyIsOverridden(overrideMap, RoughnessUseTextureProperty);
 
                     auto getValue = [&](const char* propertyName, AZStd::any& value)
                     {
@@ -1741,12 +1748,100 @@ namespace IsaacLabBridge::Host
                         return false;
                     }
 
+                    auto readBool = [](const AZStd::any& value, bool& out, bool* ok)
+                    {
+                        *ok = false;
+                        if (value.empty() || !value.is<bool>())
+                        {
+                            return;
+                        }
+                        out = AZStd::any_cast<bool>(value);
+                        *ok = true;
+                    };
+                    auto readTextureMap = [](const AZStd::any& value, AZStd::string& assetIdText, AZStd::string& catalogPath, bool* ok)
+                    {
+                        *ok = false;
+                        assetIdText.clear();
+                        catalogPath.clear();
+                        if (value.empty() || !value.is<AZ::Data::AssetId>())
+                        {
+                            return;
+                        }
+                        const auto assetId = AZStd::any_cast<AZ::Data::AssetId>(value);
+                        if (!assetId.IsValid())
+                        {
+                            return;
+                        }
+                        assetIdText = assetId.ToString<AZStd::string>();
+                        AZ::Data::AssetCatalogRequestBus::BroadcastResult(
+                            catalogPath, &AZ::Data::AssetCatalogRequestBus::Events::GetAssetPathById, assetId);
+                        *ok = true;
+                    };
+
+                    AZStd::any baseTexMapValue;
+                    getValue(BaseColorTextureMapProperty, baseTexMapValue);
+                    AZStd::string baseTexAssetId;
+                    AZStd::string baseTexPath;
+                    bool baseTexMapOk = false;
+                    readTextureMap(baseTexMapValue, baseTexAssetId, baseTexPath, &baseTexMapOk);
+                    if (baseTexRequested && !baseTexMapOk)
+                    {
+                        error = AZStd::string::format(
+                            "GetMappedMaterials: requested baseColor.textureMap on '%s/visual_%zu' slot '%s' could not be read.",
+                            object.path.c_str(), visualIndex, slot.second.c_str());
+                        return false;
+                    }
+
+                    AZStd::any baseUseTexValue;
+                    getValue(BaseColorUseTextureProperty, baseUseTexValue);
+                    bool baseUseTexture = false;
+                    bool baseUseTexOk = false;
+                    readBool(baseUseTexValue, baseUseTexture, &baseUseTexOk);
+                    if (baseTexRequested && !baseUseTexOk)
+                    {
+                        error = AZStd::string::format(
+                            "GetMappedMaterials: requested baseColor.useTexture on '%s/visual_%zu' slot '%s' could not be read.",
+                            object.path.c_str(), visualIndex, slot.second.c_str());
+                        return false;
+                    }
+
+                    AZStd::any roughTexMapValue;
+                    getValue(RoughnessTextureMapProperty, roughTexMapValue);
+                    AZStd::string roughTexAssetId;
+                    AZStd::string roughTexPath;
+                    bool roughTexMapOk = false;
+                    readTextureMap(roughTexMapValue, roughTexAssetId, roughTexPath, &roughTexMapOk);
+                    if (roughTexRequested && !roughTexMapOk)
+                    {
+                        error = AZStd::string::format(
+                            "GetMappedMaterials: requested roughness.textureMap on '%s/visual_%zu' slot '%s' could not be read.",
+                            object.path.c_str(), visualIndex, slot.second.c_str());
+                        return false;
+                    }
+
+                    AZStd::any roughUseTexValue;
+                    getValue(RoughnessUseTextureProperty, roughUseTexValue);
+                    bool roughUseTexture = false;
+                    bool roughUseTexOk = false;
+                    readBool(roughUseTexValue, roughUseTexture, &roughUseTexOk);
+                    if (roughTexRequested && !roughUseTexOk)
+                    {
+                        error = AZStd::string::format(
+                            "GetMappedMaterials: requested roughness.useTexture on '%s/visual_%zu' slot '%s' could not be read.",
+                            object.path.c_str(), visualIndex, slot.second.c_str());
+                        return false;
+                    }
+
                     writer.StartObject();
                     writer.Key("slot"); writer.String(slot.second.c_str());
                     writer.Key("overridden"); writer.StartObject();
                     writer.Key(BaseColorProperty); writer.Bool(baseOverridden);
                     writer.Key(RoughnessProperty); writer.Bool(roughOverridden);
                     writer.Key(MetallicProperty); writer.Bool(metalOverridden);
+                    writer.Key(BaseColorTextureMapProperty); writer.Bool(baseTexMapOverridden);
+                    writer.Key(BaseColorUseTextureProperty); writer.Bool(baseUseTexOverridden);
+                    writer.Key(RoughnessTextureMapProperty); writer.Bool(roughTexMapOverridden);
+                    writer.Key(RoughnessUseTextureProperty); writer.Bool(roughUseTexOverridden);
                     writer.EndObject();
                     writer.Key(BaseColorProperty);
                     if (colorOk)
@@ -1783,6 +1878,46 @@ namespace IsaacLabBridge::Host
                         // 【未读到资产默认】 allowed only when metallic was not requested/overridden.
                         writer.Null();
                     }
+
+                    auto writeTextureMap = [&](const char* propertyName, bool ok, const AZStd::string& assetIdText, const AZStd::string& catalogPath)
+                    {
+                        writer.Key(propertyName);
+                        if (ok)
+                        {
+                            writer.StartObject();
+                            writer.Key("asset_id"); writer.String(assetIdText.c_str());
+                            writer.Key("path");
+                            if (catalogPath.empty())
+                            {
+                                writer.Null();
+                            }
+                            else
+                            {
+                                writer.String(catalogPath.c_str());
+                            }
+                            writer.EndObject();
+                        }
+                        else
+                        {
+                            writer.Null();
+                        }
+                    };
+                    auto writeUseTexture = [&](const char* propertyName, bool ok, bool value)
+                    {
+                        writer.Key(propertyName);
+                        if (ok)
+                        {
+                            writer.Bool(value);
+                        }
+                        else
+                        {
+                            writer.Null();
+                        }
+                    };
+                    writeTextureMap(BaseColorTextureMapProperty, baseTexMapOk, baseTexAssetId, baseTexPath);
+                    writeUseTexture(BaseColorUseTextureProperty, baseUseTexOk, baseUseTexture);
+                    writeTextureMap(RoughnessTextureMapProperty, roughTexMapOk, roughTexAssetId, roughTexPath);
+                    writeUseTexture(RoughnessUseTextureProperty, roughUseTexOk, roughUseTexture);
                     writer.EndObject();
                 }
                 writer.EndArray();
