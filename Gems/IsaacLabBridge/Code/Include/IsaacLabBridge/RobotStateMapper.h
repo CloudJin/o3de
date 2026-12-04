@@ -40,9 +40,9 @@ namespace IsaacLabBridge
         bool hasMetallic = false;
         float metallic = 0.0f; //!< metallic.factor.
         bool hasBaseColorTexture = false;
-        AZStd::string baseColorTexture; //!< Authored mapping path; parsed only, not bound here.
+        AZStd::string baseColorTexture; //!< Authored mapping path; bound in NativeHost ApplyMappedMaterials.
         bool hasRoughnessTexture = false;
-        AZStd::string roughnessTexture; //!< Authored mapping path; parsed only, not bound here.
+        AZStd::string roughnessTexture; //!< Authored mapping path; bound in NativeHost ApplyMappedMaterials.
     };
 
     //! One render mesh of an object: a shared model product placed relative to its owner.

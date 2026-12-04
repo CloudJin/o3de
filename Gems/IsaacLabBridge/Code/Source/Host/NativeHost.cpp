@@ -14,6 +14,7 @@
 #include <Atom/RPI.Public/Scene.h>
 #include <Atom/Feature/Mesh/MeshFeatureProcessorInterface.h>
 #include <Atom/RPI.Reflect/Model/ModelAsset.h>
+#include <Atom/RPI.Reflect/Image/StreamingImageAsset.h>
 #include <AtomLyIntegration/CommonFeatures/Material/MaterialComponentBus.h>
 #include <AtomLyIntegration/CommonFeatures/Material/MaterialComponentConstants.h>
 #include <AtomLyIntegration/CommonFeatures/Mesh/MeshComponentBus.h>
@@ -1128,6 +1129,11 @@ namespace IsaacLabBridge::Host
         constexpr const char* BaseColorProperty = "baseColor.color";
         constexpr const char* RoughnessProperty = "roughness.factor";
         constexpr const char* MetallicProperty = "metallic.factor";
+        constexpr const char* BaseColorTextureMapProperty = "baseColor.textureMap";
+        constexpr const char* BaseColorUseTextureProperty = "baseColor.useTexture";
+        constexpr const char* RoughnessTextureMapProperty = "roughness.textureMap";
+        constexpr const char* RoughnessUseTextureProperty = "roughness.useTexture";
+        constexpr const char* StreamingImageProductSuffix = ".streamingimage";
 
         AZStd::string SanitizedLabel(const AZStd::string& label)
         {
@@ -1232,6 +1238,127 @@ namespace IsaacLabBridge::Host
             return true;
         }
 
+        bool SafeRelativeAssetPath(const AZStd::string& path)
+        {
+            if (path.empty() || path.size() > 2048)
+            {
+                return false;
+            }
+            size_t begin = 0;
+            for (size_t i = 0; i <= path.size(); ++i)
+            {
+                if (i < path.size() && (path[i] == '\\' || path[i] == ':' || static_cast<unsigned char>(path[i]) < 32))
+                {
+                    return false;
+                }
+                if (i == path.size() || path[i] == '/')
+                {
+                    const auto part = path.substr(begin, i - begin);
+                    if (part.empty() || part == "." || part == "..")
+                    {
+                        return false;
+                    }
+                    begin = i + 1;
+                }
+            }
+            return true;
+        }
+
+        AZStd::string NormalizeAssetPathSlashes(const AZStd::string& path)
+        {
+            AZStd::string result = path;
+            for (char& character : result)
+            {
+                if (character == '\\')
+                {
+                    character = '/';
+                }
+            }
+            return result;
+        }
+
+        bool EndsWithStreamingImageSuffix(const AZStd::string& path)
+        {
+            // ".streamingimage" is 16 characters.
+            const size_t suffixSize = 16;
+            return path.size() >= suffixSize &&
+                path.compare(path.size() - suffixSize, suffixSize, StreamingImageProductSuffix) == 0;
+        }
+
+        bool ResolveProjectRoot(AZStd::string& projectRoot, AZStd::string& error)
+        {
+            auto* registry = AZ::SettingsRegistry::Get();
+            if (registry == nullptr)
+            {
+                error = "Settings registry is not available; cannot resolve mapped textures.";
+                return false;
+            }
+            AZ::SettingsRegistryInterface::FixedValueString value;
+            if (!registry->Get(value, AZ::SettingsRegistryMergeUtils::FilePathKey_ProjectPath) || value.empty())
+            {
+                error = "Project path is not available in the settings registry; cannot resolve mapped textures.";
+                return false;
+            }
+            projectRoot.assign(value.c_str());
+            return true;
+        }
+
+        bool BindMappedTexture(
+            const AZ::EntityId& entityId,
+            const AZ::Render::MaterialAssignmentId& slotId,
+            const char* textureMapProperty,
+            const char* useTextureProperty,
+            const AZStd::string& authoredPath,
+            AZStd::string& error)
+        {
+            if (!SafeRelativeAssetPath(authoredPath))
+            {
+                error = AZStd::string::format(
+                    "Mapped texture path is not a safe project-relative asset path: %s", authoredPath.c_str());
+                return false;
+            }
+            AZStd::string projectRoot;
+            if (!ResolveProjectRoot(projectRoot, error))
+            {
+                return false;
+            }
+            AZ::IO::FixedMaxPath absolute(projectRoot.c_str());
+            absolute /= authoredPath.c_str();
+            const AZStd::string absoluteNative(absolute.LexicallyNormal().Native().c_str());
+            if (!AZ::IO::SystemFile::Exists(absoluteNative.c_str()))
+            {
+                error = AZStd::string::format("Declared mapped texture is not on disk: %s", authoredPath.c_str());
+                return false;
+            }
+            AZStd::string catalogPath = NormalizeAssetPathSlashes(authoredPath);
+            if (!EndsWithStreamingImageSuffix(catalogPath))
+            {
+                catalogPath += StreamingImageProductSuffix;
+            }
+            AZ::Data::AssetId assetId;
+            AZ::Data::AssetCatalogRequestBus::BroadcastResult(
+                assetId,
+                &AZ::Data::AssetCatalogRequestBus::Events::GetAssetIdByPath,
+                catalogPath.c_str(),
+                AZ::RPI::StreamingImageAsset::RTTI_Type(),
+                false);
+            if (!assetId.IsValid())
+            {
+                error = AZStd::string::format(
+                    "Mapped texture product was not found in the catalog: %s", catalogPath.c_str());
+                return false;
+            }
+            if (!SetMaterialPropertyValue(entityId, slotId, textureMapProperty, AZStd::any(assetId), error))
+            {
+                return false;
+            }
+            if (!SetMaterialPropertyValue(entityId, slotId, useTextureProperty, AZStd::any(true), error))
+            {
+                return false;
+            }
+            return true;
+        }
+
         bool PropertyIsOverridden(const AZ::Render::MaterialPropertyOverrideMap& values, const char* propertyName)
         {
             return values.find(AZ::Name(propertyName)) != values.end();
@@ -1312,6 +1439,41 @@ namespace IsaacLabBridge::Host
                     {
                         if (!SetMaterialPropertyValue(
                                 visual.entityId, *slotId, MetallicProperty, AZStd::any(material.metallic), error))
+                        {
+                            return false;
+                        }
+                    }
+                    // Constant color/factors are written first, including when a
+                    // texture is also present. StandardPBR baseColor.textureBlendMode
+                    // defaults to Multiply (color x texture); writing baseColor.color
+                    // first does not overwrite or prevent the later textureMap bind,
+                    // so the constant is not skipped. If that were ever shown to
+                    // clobber the bind, stop and report; do not silently drop the
+                    // constant write. roughness.factor is still written before a
+                    // roughness texture. Only the two payload texture keys are
+                    // bound; normal / clearcoat / opacity are not.
+                    if (material.hasBaseColorTexture)
+                    {
+                        if (!BindMappedTexture(
+                                visual.entityId,
+                                *slotId,
+                                BaseColorTextureMapProperty,
+                                BaseColorUseTextureProperty,
+                                material.baseColorTexture,
+                                error))
+                        {
+                            return false;
+                        }
+                    }
+                    if (material.hasRoughnessTexture)
+                    {
+                        if (!BindMappedTexture(
+                                visual.entityId,
+                                *slotId,
+                                RoughnessTextureMapProperty,
+                                RoughnessUseTextureProperty,
+                                material.roughnessTexture,
+                                error))
                         {
                             return false;
                         }
