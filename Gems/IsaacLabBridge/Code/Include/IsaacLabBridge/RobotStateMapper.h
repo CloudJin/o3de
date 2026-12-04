@@ -39,6 +39,10 @@ namespace IsaacLabBridge
         float roughness = 1.0f; //!< roughness.factor.
         bool hasMetallic = false;
         float metallic = 0.0f; //!< metallic.factor.
+        bool hasBaseColorTexture = false;
+        AZStd::string baseColorTexture; //!< Authored mapping path; parsed only, not bound here.
+        bool hasRoughnessTexture = false;
+        AZStd::string roughnessTexture; //!< Authored mapping path; parsed only, not bound here.
     };
 
     //! One render mesh of an object: a shared model product placed relative to its owner.

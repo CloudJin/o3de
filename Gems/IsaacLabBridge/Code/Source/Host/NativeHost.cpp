@@ -851,6 +851,26 @@ namespace IsaacLabBridge::Host
             return true;
         }
 
+        bool ReadOptionalPathString(const rapidjson::Value& object, const char* key, bool& has, AZStd::string& value)
+        {
+            if (!object.HasMember(key))
+            {
+                return true;
+            }
+            const auto& text = object[key];
+            if (!text.IsString())
+            {
+                return false;
+            }
+            value.assign(text.GetString(), text.GetStringLength());
+            if (value.empty() || value.size() > 2048)
+            {
+                return false;
+            }
+            has = true;
+            return true;
+        }
+
         bool ParseMaterialOverrides(const rapidjson::Value& visualValue, AZStd::vector<IsaacLabBridge::MaterialOverrideSpec>& materials)
         {
             if (!visualValue.HasMember("materials"))
@@ -865,7 +885,7 @@ namespace IsaacLabBridge::Host
             AZStd::unordered_set<AZStd::string> slots;
             for (const auto& item : array.GetArray())
             {
-                if (!OnlyMembers(item, { "slot", "base_color", "roughness", "metallic" }) ||
+                if (!OnlyMembers(item, { "slot", "base_color", "roughness", "metallic", "base_color_texture", "roughness_texture" }) ||
                     !item.HasMember("slot") || !item["slot"].IsString())
                 {
                     return false;
@@ -878,7 +898,9 @@ namespace IsaacLabBridge::Host
                 }
                 if (!ReadUnitRgb(item, "base_color", override.hasBaseColor, override.baseColor) ||
                     !ReadUnitScalar(item, "roughness", override.hasRoughness, override.roughness) ||
-                    !ReadUnitScalar(item, "metallic", override.hasMetallic, override.metallic))
+                    !ReadUnitScalar(item, "metallic", override.hasMetallic, override.metallic) ||
+                    !ReadOptionalPathString(item, "base_color_texture", override.hasBaseColorTexture, override.baseColorTexture) ||
+                    !ReadOptionalPathString(item, "roughness_texture", override.hasRoughnessTexture, override.roughnessTexture))
                 {
                     return false;
                 }
