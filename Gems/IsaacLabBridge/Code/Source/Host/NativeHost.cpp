@@ -1161,6 +1161,10 @@ namespace IsaacLabBridge::Host
         constexpr const char* BaseColorUseTextureProperty = "baseColor.useTexture";
         constexpr const char* RoughnessTextureMapProperty = "roughness.textureMap";
         constexpr const char* RoughnessUseTextureProperty = "roughness.useTexture";
+        constexpr const char* RoughnessLowerBoundProperty = "roughness.lowerBound";
+        constexpr const char* RoughnessUpperBoundProperty = "roughness.upperBound";
+        constexpr const char* MetallicTextureMapProperty = "metallic.textureMap";
+        constexpr const char* MetallicUseTextureProperty = "metallic.useTexture";
         constexpr const char* UvTileUProperty = "uv.tileU";
         constexpr const char* UvTileVProperty = "uv.tileV";
         constexpr const char* StreamingImageProductSuffix = ".streamingimage";
@@ -1879,6 +1883,31 @@ namespace IsaacLabBridge::Host
                         return false;
                     }
 
+                    AZStd::any roughLowerValue;
+                    getValue(RoughnessLowerBoundProperty, roughLowerValue);
+                    float roughLower = 0.0f;
+                    bool roughLowerOk = false;
+                    readScalar(roughLowerValue, roughLower, &roughLowerOk);
+
+                    AZStd::any roughUpperValue;
+                    getValue(RoughnessUpperBoundProperty, roughUpperValue);
+                    float roughUpper = 0.0f;
+                    bool roughUpperOk = false;
+                    readScalar(roughUpperValue, roughUpper, &roughUpperOk);
+
+                    AZStd::any metalTexMapValue;
+                    getValue(MetallicTextureMapProperty, metalTexMapValue);
+                    AZStd::string metalTexAssetId;
+                    AZStd::string metalTexPath;
+                    bool metalTexMapOk = false;
+                    readTextureMap(metalTexMapValue, metalTexAssetId, metalTexPath, &metalTexMapOk);
+
+                    AZStd::any metalUseTexValue;
+                    getValue(MetallicUseTextureProperty, metalUseTexValue);
+                    bool metalUseTexture = false;
+                    bool metalUseTexOk = false;
+                    readBool(metalUseTexValue, metalUseTexture, &metalUseTexOk);
+
                     AZStd::any uvTileUValue;
                     getValue(UvTileUProperty, uvTileUValue);
                     float uvTileU = 0.0f;
@@ -1992,6 +2021,26 @@ namespace IsaacLabBridge::Host
                     writeUseTexture(BaseColorUseTextureProperty, baseUseTexOk, baseUseTexture);
                     writeTextureMap(RoughnessTextureMapProperty, roughTexMapOk, roughTexAssetId, roughTexPath);
                     writeUseTexture(RoughnessUseTextureProperty, roughUseTexOk, roughUseTexture);
+                    writer.Key(RoughnessLowerBoundProperty);
+                    if (roughLowerOk)
+                    {
+                        writer.Double(static_cast<double>(roughLower));
+                    }
+                    else
+                    {
+                        writer.Null();
+                    }
+                    writer.Key(RoughnessUpperBoundProperty);
+                    if (roughUpperOk)
+                    {
+                        writer.Double(static_cast<double>(roughUpper));
+                    }
+                    else
+                    {
+                        writer.Null();
+                    }
+                    writeTextureMap(MetallicTextureMapProperty, metalTexMapOk, metalTexAssetId, metalTexPath);
+                    writeUseTexture(MetallicUseTextureProperty, metalUseTexOk, metalUseTexture);
                     writer.Key(UvTileUProperty);
                     if (uvTileUOk)
                     {
@@ -2263,8 +2312,8 @@ namespace IsaacLabBridge::Host
 
             if (hasRoughness)
             {
-                // Atom RoughnessInput: when useTexture=true, factor is ignored (lerp bounds×map only).
-                // VisualMaterial roughness writes the constant factor; force useTexture=false so factor is sampled.
+                // PTC-68: with roughness texture keep useTexture=true and write lowerBound=0 / upperBound=value
+                // (Atom RoughnessInput: lerp(lower,upper,sample)). Without texture, write factor only.
                 AZStd::any roughUseTexValue;
                 AZ::Render::MaterialComponentRequestBus::EventResult(
                     roughUseTexValue,
@@ -2272,28 +2321,45 @@ namespace IsaacLabBridge::Host
                     &AZ::Render::MaterialComponentRequestBus::Events::GetPropertyValue,
                     *slotId,
                     AZStd::string(RoughnessUseTextureProperty));
-                if (!roughUseTexValue.empty() && roughUseTexValue.is<bool>() && AZStd::any_cast<bool>(roughUseTexValue))
+                const bool roughUseTexOn =
+                    !roughUseTexValue.empty() && roughUseTexValue.is<bool>() && AZStd::any_cast<bool>(roughUseTexValue);
+                AZStd::any roughTexMapValue;
+                AZ::Render::MaterialComponentRequestBus::EventResult(
+                    roughTexMapValue,
+                    visual.entityId,
+                    &AZ::Render::MaterialComponentRequestBus::Events::GetPropertyValue,
+                    *slotId,
+                    AZStd::string(RoughnessTextureMapProperty));
+                const bool roughTexMapValid =
+                    !roughTexMapValue.empty() && roughTexMapValue.is<AZ::Data::AssetId>() &&
+                    AZStd::any_cast<AZ::Data::AssetId>(roughTexMapValue).IsValid();
+                if (roughUseTexOn && roughTexMapValid)
                 {
                     if (!SetMaterialPropertyValue(
-                            visual.entityId,
-                            *slotId,
-                            RoughnessUseTextureProperty,
-                            AZStd::any(false),
-                            error))
+                            visual.entityId, *slotId, RoughnessLowerBoundProperty, AZStd::any(0.0f), error))
+                    {
+                        return false;
+                    }
+                    if (!SetMaterialPropertyValue(
+                            visual.entityId, *slotId, RoughnessUpperBoundProperty, AZStd::any(roughness), error))
+                    {
+                        return false;
+                    }
+                    // Keep useTexture=true; do not turn the roughness texture off.
+                }
+                else
+                {
+                    if (!SetMaterialPropertyValue(
+                            visual.entityId, *slotId, RoughnessProperty, AZStd::any(roughness), error))
                     {
                         return false;
                     }
                 }
-                if (!SetMaterialPropertyValue(
-                        visual.entityId, *slotId, RoughnessProperty, AZStd::any(roughness), error))
-                {
-                    return false;
-                }
             }
             if (hasMetallic)
             {
-                // MetallicInput likewise ignores factor when useTexture=true.
-                constexpr const char* MetallicUseTextureProperty = "metallic.useTexture";
+                // PTC-68: with metallic texture, fail closed (no factor×map in Atom MetallicInput).
+                // Without metallic texture, write metallic.factor only.
                 AZStd::any metalUseTexValue;
                 AZ::Render::MaterialComponentRequestBus::EventResult(
                     metalUseTexValue,
@@ -2301,17 +2367,26 @@ namespace IsaacLabBridge::Host
                     &AZ::Render::MaterialComponentRequestBus::Events::GetPropertyValue,
                     *slotId,
                     AZStd::string(MetallicUseTextureProperty));
-                if (!metalUseTexValue.empty() && metalUseTexValue.is<bool>() && AZStd::any_cast<bool>(metalUseTexValue))
+                const bool metalUseTexOn =
+                    !metalUseTexValue.empty() && metalUseTexValue.is<bool>() && AZStd::any_cast<bool>(metalUseTexValue);
+                AZStd::any metalTexMapValue;
+                AZ::Render::MaterialComponentRequestBus::EventResult(
+                    metalTexMapValue,
+                    visual.entityId,
+                    &AZ::Render::MaterialComponentRequestBus::Events::GetPropertyValue,
+                    *slotId,
+                    AZStd::string(MetallicTextureMapProperty));
+                const bool metalTexMapValid =
+                    !metalTexMapValue.empty() && metalTexMapValue.is<AZ::Data::AssetId>() &&
+                    AZStd::any_cast<AZ::Data::AssetId>(metalTexMapValue).IsValid();
+                if (metalUseTexOn && metalTexMapValid)
                 {
-                    if (!SetMaterialPropertyValue(
-                            visual.entityId,
-                            *slotId,
-                            MetallicUseTextureProperty,
-                            AZStd::any(false),
-                            error))
-                    {
-                        return false;
-                    }
+                    error = AZStd::string::format(
+                        "SetMappedMaterialProperties: metallic texture is bound (metallic.useTexture=true and "
+                        "metallic.textureMap valid) on '%s'/visual; runtime metallic write fail-closed — "
+                        "Atom MetallicInput has no factor×texture or bounds. Not turning useTexture off.",
+                        path.c_str());
+                    return false;
                 }
                 if (!SetMaterialPropertyValue(
                         visual.entityId, *slotId, MetallicProperty, AZStd::any(metallic), error))
