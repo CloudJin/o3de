@@ -43,6 +43,8 @@ namespace IsaacLabBridge
         AZStd::string baseColorTexture; //!< Authored mapping path; bound in NativeHost ApplyMappedMaterials.
         bool hasRoughnessTexture = false;
         AZStd::string roughnessTexture; //!< Authored mapping path; bound in NativeHost ApplyMappedMaterials.
+        bool hasUvScale = false;
+        float uvScale[2] = { 1.0f, 1.0f }; //!< Mapping uv_scale [U, V] -> Atom uv.tileU / uv.tileV.
     };
 
     //! One render mesh of an object: a shared model product placed relative to its owner.

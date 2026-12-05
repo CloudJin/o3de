@@ -872,6 +872,33 @@ namespace IsaacLabBridge::Host
             return true;
         }
 
+        bool ReadOptionalFiniteFloat2(const rapidjson::Value& object, const char* key, bool& has, float (&values)[2])
+        {
+            if (!object.HasMember(key))
+            {
+                return true;
+            }
+            const auto& array = object[key];
+            if (!array.IsArray() || array.Size() != 2)
+            {
+                return false;
+            }
+            for (size_t i = 0; i < 2; ++i)
+            {
+                if (!array[static_cast<rapidjson::SizeType>(i)].IsNumber())
+                {
+                    return false;
+                }
+                values[i] = array[static_cast<rapidjson::SizeType>(i)].GetFloat();
+                if (!std::isfinite(values[i]))
+                {
+                    return false;
+                }
+            }
+            has = true;
+            return true;
+        }
+
         bool ParseMaterialOverrides(const rapidjson::Value& visualValue, AZStd::vector<IsaacLabBridge::MaterialOverrideSpec>& materials)
         {
             if (!visualValue.HasMember("materials"))
@@ -886,7 +913,7 @@ namespace IsaacLabBridge::Host
             AZStd::unordered_set<AZStd::string> slots;
             for (const auto& item : array.GetArray())
             {
-                if (!OnlyMembers(item, { "slot", "base_color", "roughness", "metallic", "base_color_texture", "roughness_texture" }) ||
+                if (!OnlyMembers(item, { "slot", "base_color", "roughness", "metallic", "base_color_texture", "roughness_texture", "uv_scale" }) ||
                     !item.HasMember("slot") || !item["slot"].IsString())
                 {
                     return false;
@@ -901,7 +928,8 @@ namespace IsaacLabBridge::Host
                     !ReadUnitScalar(item, "roughness", override.hasRoughness, override.roughness) ||
                     !ReadUnitScalar(item, "metallic", override.hasMetallic, override.metallic) ||
                     !ReadOptionalPathString(item, "base_color_texture", override.hasBaseColorTexture, override.baseColorTexture) ||
-                    !ReadOptionalPathString(item, "roughness_texture", override.hasRoughnessTexture, override.roughnessTexture))
+                    !ReadOptionalPathString(item, "roughness_texture", override.hasRoughnessTexture, override.roughnessTexture) ||
+                    !ReadOptionalFiniteFloat2(item, "uv_scale", override.hasUvScale, override.uvScale))
                 {
                     return false;
                 }
@@ -1133,6 +1161,8 @@ namespace IsaacLabBridge::Host
         constexpr const char* BaseColorUseTextureProperty = "baseColor.useTexture";
         constexpr const char* RoughnessTextureMapProperty = "roughness.textureMap";
         constexpr const char* RoughnessUseTextureProperty = "roughness.useTexture";
+        constexpr const char* UvTileUProperty = "uv.tileU";
+        constexpr const char* UvTileVProperty = "uv.tileV";
         constexpr const char* StreamingImageProductSuffix = ".streamingimage";
 
         AZStd::string SanitizedLabel(const AZStd::string& label)
@@ -1478,6 +1508,20 @@ namespace IsaacLabBridge::Host
                             return false;
                         }
                     }
+                    // Mapping-authored uv_scale only. Do not invent tiling defaults.
+                    if (material.hasUvScale)
+                    {
+                        if (!SetMaterialPropertyValue(
+                                visual.entityId, *slotId, UvTileUProperty, AZStd::any(material.uvScale[0]), error))
+                        {
+                            return false;
+                        }
+                        if (!SetMaterialPropertyValue(
+                                visual.entityId, *slotId, UvTileVProperty, AZStd::any(material.uvScale[1]), error))
+                        {
+                            return false;
+                        }
+                    }
                     // Missing has* fields are not written. Never write a 0.5 stand-in.
                 }
             }
@@ -1631,7 +1675,7 @@ namespace IsaacLabBridge::Host
                 for (const auto& material : visual.materials)
                 {
                     if (material.hasBaseColor || material.hasRoughness || material.hasMetallic ||
-                        material.hasBaseColorTexture || material.hasRoughnessTexture)
+                        material.hasBaseColorTexture || material.hasRoughnessTexture || material.hasUvScale)
                     {
                         requestedAny = true;
                         break;
@@ -1683,6 +1727,7 @@ namespace IsaacLabBridge::Host
                     const bool metalRequested = requested && requested->hasMetallic;
                     const bool baseTexRequested = requested && requested->hasBaseColorTexture;
                     const bool roughTexRequested = requested && requested->hasRoughnessTexture;
+                    const bool uvScaleRequested = requested && requested->hasUvScale;
                     const bool baseOverridden = PropertyIsOverridden(overrideMap, BaseColorProperty);
                     const bool roughOverridden = PropertyIsOverridden(overrideMap, RoughnessProperty);
                     const bool metalOverridden = PropertyIsOverridden(overrideMap, MetallicProperty);
@@ -1690,6 +1735,8 @@ namespace IsaacLabBridge::Host
                     const bool baseUseTexOverridden = PropertyIsOverridden(overrideMap, BaseColorUseTextureProperty);
                     const bool roughTexMapOverridden = PropertyIsOverridden(overrideMap, RoughnessTextureMapProperty);
                     const bool roughUseTexOverridden = PropertyIsOverridden(overrideMap, RoughnessUseTextureProperty);
+                    const bool uvTileUOverridden = PropertyIsOverridden(overrideMap, UvTileUProperty);
+                    const bool uvTileVOverridden = PropertyIsOverridden(overrideMap, UvTileVProperty);
 
                     auto getValue = [&](const char* propertyName, AZStd::any& value)
                     {
@@ -1832,6 +1879,31 @@ namespace IsaacLabBridge::Host
                         return false;
                     }
 
+                    AZStd::any uvTileUValue;
+                    getValue(UvTileUProperty, uvTileUValue);
+                    float uvTileU = 0.0f;
+                    bool uvTileUOk = false;
+                    readScalar(uvTileUValue, uvTileU, &uvTileUOk);
+                    if (uvScaleRequested && !uvTileUOk)
+                    {
+                        error = AZStd::string::format(
+                            "GetMappedMaterials: requested uv.tileU on '%s/visual_%zu' slot '%s' could not be read.",
+                            object.path.c_str(), visualIndex, slot.second.c_str());
+                        return false;
+                    }
+                    AZStd::any uvTileVValue;
+                    getValue(UvTileVProperty, uvTileVValue);
+                    float uvTileV = 0.0f;
+                    bool uvTileVOk = false;
+                    readScalar(uvTileVValue, uvTileV, &uvTileVOk);
+                    if (uvScaleRequested && !uvTileVOk)
+                    {
+                        error = AZStd::string::format(
+                            "GetMappedMaterials: requested uv.tileV on '%s/visual_%zu' slot '%s' could not be read.",
+                            object.path.c_str(), visualIndex, slot.second.c_str());
+                        return false;
+                    }
+
                     writer.StartObject();
                     writer.Key("slot"); writer.String(slot.second.c_str());
                     writer.Key("overridden"); writer.StartObject();
@@ -1842,6 +1914,8 @@ namespace IsaacLabBridge::Host
                     writer.Key(BaseColorUseTextureProperty); writer.Bool(baseUseTexOverridden);
                     writer.Key(RoughnessTextureMapProperty); writer.Bool(roughTexMapOverridden);
                     writer.Key(RoughnessUseTextureProperty); writer.Bool(roughUseTexOverridden);
+                    writer.Key(UvTileUProperty); writer.Bool(uvTileUOverridden);
+                    writer.Key(UvTileVProperty); writer.Bool(uvTileVOverridden);
                     writer.EndObject();
                     writer.Key(BaseColorProperty);
                     if (colorOk)
@@ -1918,6 +1992,24 @@ namespace IsaacLabBridge::Host
                     writeUseTexture(BaseColorUseTextureProperty, baseUseTexOk, baseUseTexture);
                     writeTextureMap(RoughnessTextureMapProperty, roughTexMapOk, roughTexAssetId, roughTexPath);
                     writeUseTexture(RoughnessUseTextureProperty, roughUseTexOk, roughUseTexture);
+                    writer.Key(UvTileUProperty);
+                    if (uvTileUOk)
+                    {
+                        writer.Double(static_cast<double>(uvTileU));
+                    }
+                    else
+                    {
+                        writer.Null();
+                    }
+                    writer.Key(UvTileVProperty);
+                    if (uvTileVOk)
+                    {
+                        writer.Double(static_cast<double>(uvTileV));
+                    }
+                    else
+                    {
+                        writer.Null();
+                    }
                     writer.EndObject();
                 }
                 writer.EndArray();
