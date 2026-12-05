@@ -2073,13 +2073,13 @@ namespace IsaacLabBridge::Host
         for (const auto& item : writes)
         {
             if (!item.IsObject() ||
-                !OnlyMembers(item, { "path", "visual_index", "slot", "base_color" }) ||
+                !OnlyMembers(item, { "path", "visual_index", "slot", "base_color", "roughness", "metallic" }) ||
                 !item.HasMember("path") || !item["path"].IsString() ||
                 !item.HasMember("visual_index") || !item["visual_index"].IsUint() ||
-                !item.HasMember("slot") || !item["slot"].IsString() ||
-                !item.HasMember("base_color"))
+                !item.HasMember("slot") || !item["slot"].IsString())
             {
-                error = "SetMappedMaterialProperties write entries must contain only path, visual_index, slot, base_color.";
+                error = "SetMappedMaterialProperties write entries must contain path, visual_index, slot, "
+                        "and only optional base_color/roughness/metallic.";
                 return false;
             }
 
@@ -2094,11 +2094,23 @@ namespace IsaacLabBridge::Host
 
             bool hasBaseColor = false;
             float baseColor[3] = { 1.0f, 1.0f, 1.0f };
-            if (!ReadUnitRgb(item, "base_color", hasBaseColor, baseColor) || !hasBaseColor)
+            bool hasRoughness = false;
+            float roughness = 0.0f;
+            bool hasMetallic = false;
+            float metallic = 0.0f;
+            if (!ReadUnitRgb(item, "base_color", hasBaseColor, baseColor) ||
+                !ReadUnitScalar(item, "roughness", hasRoughness, roughness) ||
+                !ReadUnitScalar(item, "metallic", hasMetallic, metallic))
             {
                 error = AZStd::string::format(
-                    "SetMappedMaterialProperties base_color invalid for path '%s' slot '%s'.",
+                    "SetMappedMaterialProperties base_color/roughness/metallic invalid for path '%s' slot '%s'.",
                     path.c_str(), slot.c_str());
+                return false;
+            }
+            if (!hasBaseColor && !hasRoughness && !hasMetallic)
+            {
+                error = "SetMappedMaterialProperties write entry must include at least one of "
+                        "base_color, roughness, metallic (missing values are not invented).";
                 return false;
             }
 
@@ -2136,14 +2148,7 @@ namespace IsaacLabBridge::Host
                     break;
                 }
             }
-            if (authored != nullptr && authored->hasBaseColorTexture)
-            {
-                error = AZStd::string::format(
-                    "SetMappedMaterialProperties: path '%s'/visual_%zu slot '%s' has base_color_texture; "
-                    "first-cut color writer refuses textured materials (no diffuse_tint approximation).",
-                    path.c_str(), visualIndex, slot.c_str());
-                return false;
-            }
+            const bool textured = authored != nullptr && authored->hasBaseColorTexture;
 
             AZStd::vector<AZStd::pair<AZ::Render::MaterialAssignmentId, AZStd::string>> slotLabels;
             CollectModelWideSlotLabels(visual.entityId, slotLabels);
@@ -2157,10 +2162,23 @@ namespace IsaacLabBridge::Host
 
             IsaacLabBridge::MaterialOverrideSpec probe;
             probe.slot = slot;
-            probe.hasBaseColor = true;
-            probe.baseColor[0] = baseColor[0];
-            probe.baseColor[1] = baseColor[1];
-            probe.baseColor[2] = baseColor[2];
+            if (hasBaseColor)
+            {
+                probe.hasBaseColor = true;
+                probe.baseColor[0] = baseColor[0];
+                probe.baseColor[1] = baseColor[1];
+                probe.baseColor[2] = baseColor[2];
+            }
+            if (hasRoughness)
+            {
+                probe.hasRoughness = true;
+                probe.roughness = roughness;
+            }
+            if (hasMetallic)
+            {
+                probe.hasMetallic = true;
+                probe.metallic = metallic;
+            }
             AZStd::vector<IsaacLabBridge::MaterialOverrideSpec> probeList;
             if (authored != nullptr)
             {
@@ -2179,37 +2197,85 @@ namespace IsaacLabBridge::Host
                 return false;
             }
 
-            // Mapping-authored base_color_texture already failed above. Asset defaults may still
-            // leave baseColor.useTexture=true without an authored mapping texture; for first-cut
-            // constant color writes, force useTexture=false so baseColor.color is sampled.
-            AZStd::any useTextureValue;
-            AZ::Render::MaterialComponentRequestBus::EventResult(
-                useTextureValue,
-                visual.entityId,
-                &AZ::Render::MaterialComponentRequestBus::Events::GetPropertyValue,
-                *slotId,
-                AZStd::string(BaseColorUseTextureProperty));
-            if (!useTextureValue.empty() && useTextureValue.is<bool>() && AZStd::any_cast<bool>(useTextureValue))
+            if (hasBaseColor)
             {
+                if (textured)
+                {
+                    // PTC-64/65: textured color corresponds to tint x texture under Multiply.
+                    // Keep useTexture=true; never turn the texture off as a fake tint; do not change blend mode.
+                    AZStd::any useTextureValue;
+                    AZ::Render::MaterialComponentRequestBus::EventResult(
+                        useTextureValue,
+                        visual.entityId,
+                        &AZ::Render::MaterialComponentRequestBus::Events::GetPropertyValue,
+                        *slotId,
+                        AZStd::string(BaseColorUseTextureProperty));
+                    const bool useTextureOn =
+                        !useTextureValue.empty() && useTextureValue.is<bool>() && AZStd::any_cast<bool>(useTextureValue);
+                    if (!useTextureOn)
+                    {
+                        if (!SetMaterialPropertyValue(
+                                visual.entityId,
+                                *slotId,
+                                BaseColorUseTextureProperty,
+                                AZStd::any(true),
+                                error))
+                        {
+                            return false;
+                        }
+                    }
+                }
+                else
+                {
+                    // Untextured path: asset defaults may leave useTexture=true without a mapping texture;
+                    // force false so baseColor.color is sampled (PTC-60 first-cut behavior, must not regress).
+                    AZStd::any useTextureValue;
+                    AZ::Render::MaterialComponentRequestBus::EventResult(
+                        useTextureValue,
+                        visual.entityId,
+                        &AZ::Render::MaterialComponentRequestBus::Events::GetPropertyValue,
+                        *slotId,
+                        AZStd::string(BaseColorUseTextureProperty));
+                    if (!useTextureValue.empty() && useTextureValue.is<bool>() && AZStd::any_cast<bool>(useTextureValue))
+                    {
+                        if (!SetMaterialPropertyValue(
+                                visual.entityId,
+                                *slotId,
+                                BaseColorUseTextureProperty,
+                                AZStd::any(false),
+                                error))
+                        {
+                            return false;
+                        }
+                    }
+                }
+
                 if (!SetMaterialPropertyValue(
                         visual.entityId,
                         *slotId,
-                        BaseColorUseTextureProperty,
-                        AZStd::any(false),
+                        BaseColorProperty,
+                        AZStd::any(AZ::Color(baseColor[0], baseColor[1], baseColor[2], 1.0f)),
                         error))
                 {
                     return false;
                 }
             }
 
-            if (!SetMaterialPropertyValue(
-                    visual.entityId,
-                    *slotId,
-                    BaseColorProperty,
-                    AZStd::any(AZ::Color(baseColor[0], baseColor[1], baseColor[2], 1.0f)),
-                    error))
+            if (hasRoughness)
             {
-                return false;
+                if (!SetMaterialPropertyValue(
+                        visual.entityId, *slotId, RoughnessProperty, AZStd::any(roughness), error))
+                {
+                    return false;
+                }
+            }
+            if (hasMetallic)
+            {
+                if (!SetMaterialPropertyValue(
+                        visual.entityId, *slotId, MetallicProperty, AZStd::any(metallic), error))
+                {
+                    return false;
+                }
             }
         }
         return true;
