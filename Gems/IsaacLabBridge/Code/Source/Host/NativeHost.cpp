@@ -2034,6 +2034,187 @@ namespace IsaacLabBridge::Host
         return true;
     }
 
+
+    bool NativeHost::SetMappedMaterialProperties(const AZStd::string& descriptor, AZStd::string& error)
+    {
+        if (!m_open || !s_app)
+        {
+            error = "NativeHost is not open.";
+            return false;
+        }
+        if (!m_sceneLoaded || m_mappedObjects.empty() || !EnsureBoundGenerationReady(error))
+        {
+            if (error.empty())
+            {
+                error = "No native mapped scene is loaded.";
+            }
+            return false;
+        }
+
+        rapidjson::Document document;
+        document.Parse(descriptor.c_str());
+        if (document.HasParseError() || !document.IsObject())
+        {
+            error = "SetMappedMaterialProperties descriptor must be a JSON object.";
+            return false;
+        }
+        if (!OnlyMembers(document, { "writes" }) || !document.HasMember("writes") || !document["writes"].IsArray())
+        {
+            error = "SetMappedMaterialProperties requires a writes array and no other top-level members.";
+            return false;
+        }
+        const auto& writes = document["writes"].GetArray();
+        if (writes.Empty())
+        {
+            error = "SetMappedMaterialProperties writes array is empty.";
+            return false;
+        }
+
+        for (const auto& item : writes)
+        {
+            if (!item.IsObject() ||
+                !OnlyMembers(item, { "path", "visual_index", "slot", "base_color" }) ||
+                !item.HasMember("path") || !item["path"].IsString() ||
+                !item.HasMember("visual_index") || !item["visual_index"].IsUint() ||
+                !item.HasMember("slot") || !item["slot"].IsString() ||
+                !item.HasMember("base_color"))
+            {
+                error = "SetMappedMaterialProperties write entries must contain only path, visual_index, slot, base_color.";
+                return false;
+            }
+
+            const AZStd::string path(item["path"].GetString(), item["path"].GetStringLength());
+            const size_t visualIndex = static_cast<size_t>(item["visual_index"].GetUint());
+            const AZStd::string slot(item["slot"].GetString(), item["slot"].GetStringLength());
+            if (path.empty() || slot.empty())
+            {
+                error = "SetMappedMaterialProperties path/slot must be non-empty.";
+                return false;
+            }
+
+            bool hasBaseColor = false;
+            float baseColor[3] = { 1.0f, 1.0f, 1.0f };
+            if (!ReadUnitRgb(item, "base_color", hasBaseColor, baseColor) || !hasBaseColor)
+            {
+                error = AZStd::string::format(
+                    "SetMappedMaterialProperties base_color invalid for path '%s' slot '%s'.",
+                    path.c_str(), slot.c_str());
+                return false;
+            }
+
+            const MappedObject* object = nullptr;
+            for (const auto& candidate : m_mappedObjects)
+            {
+                if (candidate.path == path)
+                {
+                    object = &candidate;
+                    break;
+                }
+            }
+            if (object == nullptr)
+            {
+                error = AZStd::string::format(
+                    "SetMappedMaterialProperties: mapped path '%s' not found after LoadMappedScene.",
+                    path.c_str());
+                return false;
+            }
+            if (visualIndex >= object->visuals.size())
+            {
+                error = AZStd::string::format(
+                    "SetMappedMaterialProperties: visual_index %zu out of range for path '%s'.",
+                    visualIndex, path.c_str());
+                return false;
+            }
+            const MappedVisual& visual = object->visuals[visualIndex];
+
+            const IsaacLabBridge::MaterialOverrideSpec* authored = nullptr;
+            for (const auto& material : visual.materials)
+            {
+                if (material.slot == slot)
+                {
+                    authored = &material;
+                    break;
+                }
+            }
+            if (authored != nullptr && authored->hasBaseColorTexture)
+            {
+                error = AZStd::string::format(
+                    "SetMappedMaterialProperties: path '%s'/visual_%zu slot '%s' has base_color_texture; "
+                    "first-cut color writer refuses textured materials (no diffuse_tint approximation).",
+                    path.c_str(), visualIndex, slot.c_str());
+                return false;
+            }
+
+            AZStd::vector<AZStd::pair<AZ::Render::MaterialAssignmentId, AZStd::string>> slotLabels;
+            CollectModelWideSlotLabels(visual.entityId, slotLabels);
+            if (slotLabels.empty())
+            {
+                error = AZStd::string::format(
+                    "SetMappedMaterialProperties: path '%s'/visual_%zu has no material labels.",
+                    path.c_str(), visualIndex);
+                return false;
+            }
+
+            IsaacLabBridge::MaterialOverrideSpec probe;
+            probe.slot = slot;
+            probe.hasBaseColor = true;
+            probe.baseColor[0] = baseColor[0];
+            probe.baseColor[1] = baseColor[1];
+            probe.baseColor[2] = baseColor[2];
+            AZStd::vector<IsaacLabBridge::MaterialOverrideSpec> probeList;
+            if (authored != nullptr)
+            {
+                probeList = visual.materials;
+            }
+            else
+            {
+                probeList.push_back(probe);
+            }
+            const AZ::Render::MaterialAssignmentId* slotId = MatchMaterialSlot(slotLabels, probe, probeList);
+            if (slotId == nullptr)
+            {
+                error = AZStd::string::format(
+                    "SetMappedMaterialProperties: path '%s'/visual_%zu has no material slot '%s'.",
+                    path.c_str(), visualIndex, slot.c_str());
+                return false;
+            }
+
+            // Mapping-authored base_color_texture already failed above. Asset defaults may still
+            // leave baseColor.useTexture=true without an authored mapping texture; for first-cut
+            // constant color writes, force useTexture=false so baseColor.color is sampled.
+            AZStd::any useTextureValue;
+            AZ::Render::MaterialComponentRequestBus::EventResult(
+                useTextureValue,
+                visual.entityId,
+                &AZ::Render::MaterialComponentRequestBus::Events::GetPropertyValue,
+                *slotId,
+                AZStd::string(BaseColorUseTextureProperty));
+            if (!useTextureValue.empty() && useTextureValue.is<bool>() && AZStd::any_cast<bool>(useTextureValue))
+            {
+                if (!SetMaterialPropertyValue(
+                        visual.entityId,
+                        *slotId,
+                        BaseColorUseTextureProperty,
+                        AZStd::any(false),
+                        error))
+                {
+                    return false;
+                }
+            }
+
+            if (!SetMaterialPropertyValue(
+                    visual.entityId,
+                    *slotId,
+                    BaseColorProperty,
+                    AZStd::any(AZ::Color(baseColor[0], baseColor[1], baseColor[2], 1.0f)),
+                    error))
+            {
+                return false;
+            }
+        }
+        return true;
+    }
+
     bool NativeHost::GetSegmentationIdTable(AZStd::string& result, AZStd::string& error) const
     {
         if (!m_open || !s_app)

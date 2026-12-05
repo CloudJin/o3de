@@ -192,6 +192,10 @@ namespace IsaacLabBridge::Host
         bool LoadMappedScene(const AZStd::string& descriptor, AZStd::string& error);
         bool GetMappedScene(AZStd::string& result, AZStd::string& error) const;
         bool GetMappedMaterials(AZStd::string& result, AZStd::string& error) const;
+        //! Runtime write of already-loaded mapped Atom material properties (PTC-60).
+        //! JSON: {"writes":[{"path":...,"visual_index":N,"slot":...,"base_color":[r,g,b]}, ...]}.
+        //! First cut: base_color only; textured slots and unknown keys fail closed.
+        bool SetMappedMaterialProperties(const AZStd::string& descriptor, AZStd::string& error);
         //! Runtime objectId / entityId table for the loaded mapped scene.
         //! Joins to the Python baked stable-id table by (path, visual_index).
         //! Does not invent labels and is not a UsdSemantics.LabelsAPI runtime.
