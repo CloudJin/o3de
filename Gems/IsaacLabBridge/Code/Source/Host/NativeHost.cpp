@@ -2263,6 +2263,27 @@ namespace IsaacLabBridge::Host
 
             if (hasRoughness)
             {
+                // Atom RoughnessInput: when useTexture=true, factor is ignored (lerp bounds×map only).
+                // VisualMaterial roughness writes the constant factor; force useTexture=false so factor is sampled.
+                AZStd::any roughUseTexValue;
+                AZ::Render::MaterialComponentRequestBus::EventResult(
+                    roughUseTexValue,
+                    visual.entityId,
+                    &AZ::Render::MaterialComponentRequestBus::Events::GetPropertyValue,
+                    *slotId,
+                    AZStd::string(RoughnessUseTextureProperty));
+                if (!roughUseTexValue.empty() && roughUseTexValue.is<bool>() && AZStd::any_cast<bool>(roughUseTexValue))
+                {
+                    if (!SetMaterialPropertyValue(
+                            visual.entityId,
+                            *slotId,
+                            RoughnessUseTextureProperty,
+                            AZStd::any(false),
+                            error))
+                    {
+                        return false;
+                    }
+                }
                 if (!SetMaterialPropertyValue(
                         visual.entityId, *slotId, RoughnessProperty, AZStd::any(roughness), error))
                 {
@@ -2271,6 +2292,27 @@ namespace IsaacLabBridge::Host
             }
             if (hasMetallic)
             {
+                // MetallicInput likewise ignores factor when useTexture=true.
+                constexpr const char* MetallicUseTextureProperty = "metallic.useTexture";
+                AZStd::any metalUseTexValue;
+                AZ::Render::MaterialComponentRequestBus::EventResult(
+                    metalUseTexValue,
+                    visual.entityId,
+                    &AZ::Render::MaterialComponentRequestBus::Events::GetPropertyValue,
+                    *slotId,
+                    AZStd::string(MetallicUseTextureProperty));
+                if (!metalUseTexValue.empty() && metalUseTexValue.is<bool>() && AZStd::any_cast<bool>(metalUseTexValue))
+                {
+                    if (!SetMaterialPropertyValue(
+                            visual.entityId,
+                            *slotId,
+                            MetallicUseTextureProperty,
+                            AZStd::any(false),
+                            error))
+                    {
+                        return false;
+                    }
+                }
                 if (!SetMaterialPropertyValue(
                         visual.entityId, *slotId, MetallicProperty, AZStd::any(metallic), error))
                 {
