@@ -7,6 +7,7 @@
  */
 #pragma once
 
+
 #include <Atom/Feature/Utils/FrameCaptureBus.h>
 #include <Atom/RHI.Reflect/Format.h>
 #include <Atom/RPI.Public/Pass/AttachmentReadback.h>
@@ -196,6 +197,22 @@ namespace IsaacLabBridge::Host
         //! JSON: {"writes":[{"path":...,"visual_index":N,"slot":...,"base_color":[r,g,b]}, ...]}.
         //! First cut: base_color only; textured slots and unknown keys fail closed.
         bool SetMappedMaterialProperties(const AZStd::string& descriptor, AZStd::string& error);
+        //! PTC-74: upload CPU pixel buffer and bind to a mapped material texture slot.
+        //! Not part of the official VisualMaterial runtime channel table.
+        //! textureSlot: "base_color" (baseColor.textureMap) or "roughness" (roughness.textureMap).
+        //! pixels: contiguous uint8 HxWxC (C in {1,3,4}); base_color converts LinearSRGB->ACEScg like load path.
+        //! Keeps useTexture=true. Fail-closed when Host closed / invalid entity-slot / empty / unsupported slot.
+        bool UploadAndBindMappedMaterialTexture(
+            const AZStd::string& path,
+            size_t visualIndex,
+            const AZStd::string& slot,
+            const AZStd::string& textureSlot,
+            uint32_t height,
+            uint32_t width,
+            uint32_t channels,
+            const uint8_t* pixels,
+            size_t pixelBytes,
+            AZStd::string& error);
         //! Runtime objectId / entityId table for the loaded mapped scene.
         //! Joins to the Python baked stable-id table by (path, visual_index).
         //! Does not invent labels and is not a UsdSemantics.LabelsAPI runtime.
@@ -467,6 +484,9 @@ namespace IsaacLabBridge::Host
             AZStd::vector<MappedVisual> visuals;
         };
         AZStd::vector<MappedObject> m_mappedObjects;
+        //! PTC-74: opaque holder for runtime StreamingImage instances (defined in NativeHost.cpp).
+        struct RuntimeUploadedTextureHold;
+        AZStd::unique_ptr<RuntimeUploadedTextureHold> m_runtimeUploadedTextureHold;
 
         bool m_pendingOccupied = false;
         std::int64_t m_pendingFrameId = -1;

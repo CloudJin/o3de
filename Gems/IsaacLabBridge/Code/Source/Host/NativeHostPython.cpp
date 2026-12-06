@@ -753,6 +753,107 @@ extern "C"
         Py_RETURN_NONE;
     }
 
+
+    static PyObject* NativeUploadAndBindMappedMaterialTexture(PyObject*, PyObject* args, PyObject* kwargs)
+    {
+        // PTC-74: runtime texture upload + bind. Not a VisualMaterial channel.
+        static const char* kwlist[] = {
+            "path", "visual_index", "slot", "texture_slot", "pixels", nullptr};
+        const char* path = nullptr;
+        unsigned long long visualIndex = 0;
+        const char* slot = nullptr;
+        const char* textureSlot = nullptr;
+        PyObject* pixelsObj = nullptr;
+        if (!PyArg_ParseTupleAndKeywords(
+                args,
+                kwargs,
+                "sKssO:upload_and_bind_mapped_material_texture",
+                const_cast<char**>(kwlist),
+                &path,
+                &visualIndex,
+                &slot,
+                &textureSlot,
+                &pixelsObj))
+        {
+            return nullptr;
+        }
+        if (pixelsObj == nullptr || pixelsObj == Py_None)
+        {
+            return RaiseValue("upload_and_bind_mapped_material_texture refuses empty pixels");
+        }
+        BufferView buffer;
+        // Accept HxWxC uint8; shape validated below after acquire with free last dim.
+        const Py_ssize_t freeShape[3] = { -1, -1, -1 };
+        if (!buffer.Acquire(pixelsObj, "pixels", "B", 3, freeShape))
+        {
+            // Acquire already set error for non-buffer / wrong ndim / dtype.
+            // Also allow HxW for single-channel by retrying ndim=2.
+            PyErr_Clear();
+            BufferView buffer2;
+            const Py_ssize_t freeShape2[2] = { -1, -1 };
+            if (!buffer2.Acquire(pixelsObj, "pixels", "B", 2, freeShape2))
+            {
+                return nullptr;
+            }
+            const uint32_t height = static_cast<uint32_t>(buffer2.view.shape[0]);
+            const uint32_t width = static_cast<uint32_t>(buffer2.view.shape[1]);
+            const uint32_t channels = 1u;
+            const size_t bytes = static_cast<size_t>(buffer2.view.len);
+            AZStd::string error;
+            if (!IsaacLabBridge::Host::NativeHost::Instance().UploadAndBindMappedMaterialTexture(
+                    path,
+                    static_cast<size_t>(visualIndex),
+                    slot,
+                    textureSlot,
+                    height,
+                    width,
+                    channels,
+                    static_cast<const uint8_t*>(buffer2.view.buf),
+                    bytes,
+                    error))
+            {
+                if (error.find("unsupported") != AZStd::string::npos ||
+                    error.find("empty") != AZStd::string::npos ||
+                    error.find("channels") != AZStd::string::npos ||
+                    error.find("pixelBytes") != AZStd::string::npos ||
+                    error.find("must be") != AZStd::string::npos)
+                {
+                    return RaiseValue(error);
+                }
+                return RaiseRuntime(error);
+            }
+            Py_RETURN_NONE;
+        }
+        const uint32_t height = static_cast<uint32_t>(buffer.view.shape[0]);
+        const uint32_t width = static_cast<uint32_t>(buffer.view.shape[1]);
+        const uint32_t channels = static_cast<uint32_t>(buffer.view.shape[2]);
+        const size_t bytes = static_cast<size_t>(buffer.view.len);
+        AZStd::string error;
+        if (!IsaacLabBridge::Host::NativeHost::Instance().UploadAndBindMappedMaterialTexture(
+                path,
+                static_cast<size_t>(visualIndex),
+                slot,
+                textureSlot,
+                height,
+                width,
+                channels,
+                static_cast<const uint8_t*>(buffer.view.buf),
+                bytes,
+                error))
+        {
+            if (error.find("unsupported") != AZStd::string::npos ||
+                error.find("empty") != AZStd::string::npos ||
+                error.find("channels") != AZStd::string::npos ||
+                error.find("pixelBytes") != AZStd::string::npos ||
+                error.find("must be") != AZStd::string::npos)
+            {
+                return RaiseValue(error);
+            }
+            return RaiseRuntime(error);
+        }
+        Py_RETURN_NONE;
+    }
+
     static PyObject* NativeGetSegmentationIdTable(PyObject*, PyObject*)
     {
         AZStd::string result;
@@ -1424,6 +1525,9 @@ extern "C"
         { "set_mapped_material_properties", reinterpret_cast<PyCFunction>(NativeSetMappedMaterialProperties),
           METH_VARARGS | METH_KEYWORDS,
           "Write supported numeric properties onto already-loaded mapped Atom material instances. JSON descriptor writes array with path/visual_index/slot/base_color. Fail-closed." },
+        { "upload_and_bind_mapped_material_texture", reinterpret_cast<PyCFunction>(NativeUploadAndBindMappedMaterialTexture),
+          METH_VARARGS | METH_KEYWORDS,
+          "PTC-74: upload uint8 HxWxC pixels and bind to mapped material texture_slot (base_color|roughness). Fail-closed. Not a VisualMaterial channel." },
         { "get_segmentation_id_table", NativeGetSegmentationIdTable, METH_NOARGS,
           "Return JSON joining mapped (path, visual_index) to runtime object_id / written_id. Not LabelsAPI." },
         { "create", reinterpret_cast<PyCFunction>(NativeCreate), METH_VARARGS | METH_KEYWORDS,

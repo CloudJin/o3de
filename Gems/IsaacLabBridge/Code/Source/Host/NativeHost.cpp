@@ -15,6 +15,11 @@
 #include <Atom/Feature/Mesh/MeshFeatureProcessorInterface.h>
 #include <Atom/RPI.Reflect/Model/ModelAsset.h>
 #include <Atom/RPI.Reflect/Image/StreamingImageAsset.h>
+#include <Atom/RPI.Public/Image/StreamingImage.h>
+#include <Atom/RPI.Public/Image/StreamingImagePool.h>
+#include <Atom/RPI.Public/Image/ImageSystemInterface.h>
+#include <Atom/RPI.Public/ColorManagement/TransformColor.h>
+#include <Atom/RHI.Reflect/ImageDescriptor.h>
 #include <AtomLyIntegration/CommonFeatures/Material/MaterialComponentBus.h>
 #include <AtomLyIntegration/CommonFeatures/Material/MaterialComponentConstants.h>
 #include <AtomLyIntegration/CommonFeatures/Mesh/MeshComponentBus.h>
@@ -370,6 +375,12 @@ namespace IsaacLabBridge::Host
         return s_instance;
     }
 
+
+    struct NativeHost::RuntimeUploadedTextureHold
+    {
+        AZStd::vector<AZ::Data::Instance<AZ::RPI::StreamingImage>> images;
+    };
+
     NativeHost::~NativeHost()
     {
         Shutdown();
@@ -625,6 +636,10 @@ namespace IsaacLabBridge::Host
             }
         }
         m_mappedObjects.clear();
+        if (m_runtimeUploadedTextureHold)
+        {
+            m_runtimeUploadedTextureHold->images.clear();
+        }
         if (s_app && !m_entities.empty())
         {
             for (const auto& entry : m_entities)
@@ -2395,6 +2410,234 @@ namespace IsaacLabBridge::Host
                 }
             }
         }
+        return true;
+    }
+
+
+
+    bool NativeHost::UploadAndBindMappedMaterialTexture(
+        const AZStd::string& path,
+        size_t visualIndex,
+        const AZStd::string& slot,
+        const AZStd::string& textureSlot,
+        uint32_t height,
+        uint32_t width,
+        uint32_t channels,
+        const uint8_t* pixels,
+        size_t pixelBytes,
+        AZStd::string& error)
+    {
+        // PTC-74: separate from official VisualMaterial runtime numeric channels.
+        if (!m_open || !s_app)
+        {
+            error = "NativeHost is not open.";
+            return false;
+        }
+        if (!m_sceneLoaded || m_mappedObjects.empty() || !EnsureBoundGenerationReady(error))
+        {
+            if (error.empty())
+            {
+                error = "No native mapped scene is loaded.";
+            }
+            return false;
+        }
+        if (path.empty() || slot.empty())
+        {
+            error = "UploadAndBindMappedMaterialTexture path/slot must be non-empty.";
+            return false;
+        }
+        if (pixels == nullptr || pixelBytes == 0 || height == 0 || width == 0)
+        {
+            error = "UploadAndBindMappedMaterialTexture refuses empty texture.";
+            return false;
+        }
+        if (!(channels == 1 || channels == 3 || channels == 4))
+        {
+            error = "UploadAndBindMappedMaterialTexture channels must be 1, 3, or 4.";
+            return false;
+        }
+        const size_t expectedBytes = static_cast<size_t>(height) * static_cast<size_t>(width) * static_cast<size_t>(channels);
+        if (pixelBytes != expectedBytes)
+        {
+            error = AZStd::string::format(
+                "UploadAndBindMappedMaterialTexture pixelBytes %zu does not match height*width*channels=%zu.",
+                pixelBytes,
+                expectedBytes);
+            return false;
+        }
+
+        const char* textureMapProperty = nullptr;
+        const char* useTextureProperty = nullptr;
+        const bool isBaseColor = (textureSlot == "base_color");
+        const bool isRoughness = (textureSlot == "roughness");
+        if (isBaseColor)
+        {
+            textureMapProperty = "baseColor.textureMap";
+            useTextureProperty = "baseColor.useTexture";
+        }
+        else if (isRoughness)
+        {
+            textureMapProperty = "roughness.textureMap";
+            useTextureProperty = "roughness.useTexture";
+        }
+        else
+        {
+            error = AZStd::string::format(
+                "UploadAndBindMappedMaterialTexture unsupported texture_slot '%s' "
+                "(supported: base_color, roughness).",
+                textureSlot.c_str());
+            return false;
+        }
+
+        const MappedObject* object = nullptr;
+        for (const auto& candidate : m_mappedObjects)
+        {
+            if (candidate.path == path)
+            {
+                object = &candidate;
+                break;
+            }
+        }
+        if (object == nullptr)
+        {
+            error = AZStd::string::format(
+                "UploadAndBindMappedMaterialTexture: mapped path '%s' not found after LoadMappedScene.",
+                path.c_str());
+            return false;
+        }
+        if (visualIndex >= object->visuals.size())
+        {
+            error = AZStd::string::format(
+                "UploadAndBindMappedMaterialTexture: visual_index %zu out of range for path '%s'.",
+                visualIndex,
+                path.c_str());
+            return false;
+        }
+        const MappedVisual& visual = object->visuals[visualIndex];
+
+        AZStd::vector<AZStd::pair<AZ::Render::MaterialAssignmentId, AZStd::string>> slotLabels;
+        CollectModelWideSlotLabels(visual.entityId, slotLabels);
+        if (slotLabels.empty())
+        {
+            error = AZStd::string::format(
+                "UploadAndBindMappedMaterialTexture: path '%s'/visual_%zu has no material labels.",
+                path.c_str(),
+                visualIndex);
+            return false;
+        }
+
+        IsaacLabBridge::MaterialOverrideSpec probe;
+        probe.slot = slot;
+        AZStd::vector<IsaacLabBridge::MaterialOverrideSpec> probeList = visual.materials;
+        if (probeList.empty())
+        {
+            probeList.push_back(probe);
+        }
+        const AZ::Render::MaterialAssignmentId* slotId = MatchMaterialSlot(slotLabels, probe, probeList);
+        if (slotId == nullptr)
+        {
+            error = AZStd::string::format(
+                "UploadAndBindMappedMaterialTexture: path '%s'/visual_%zu has no material slot '%s'.",
+                path.c_str(),
+                visualIndex,
+                slot.c_str());
+            return false;
+        }
+
+        // Expand to RGBA8; for base_color convert LinearSRGB -> ACEScg (same transform Atom Material uses).
+        AZStd::vector<uint8_t> rgba;
+        rgba.resize(static_cast<size_t>(height) * static_cast<size_t>(width) * 4u);
+        for (uint32_t y = 0; y < height; ++y)
+        {
+            for (uint32_t x = 0; x < width; ++x)
+            {
+                const size_t src = (static_cast<size_t>(y) * width + x) * channels;
+                const size_t dst = (static_cast<size_t>(y) * width + x) * 4u;
+                float r = 0.0f;
+                float g = 0.0f;
+                float b = 0.0f;
+                float a = 1.0f;
+                if (channels == 1)
+                {
+                    r = g = b = pixels[src] / 255.0f;
+                }
+                else if (channels == 3)
+                {
+                    r = pixels[src + 0] / 255.0f;
+                    g = pixels[src + 1] / 255.0f;
+                    b = pixels[src + 2] / 255.0f;
+                }
+                else
+                {
+                    r = pixels[src + 0] / 255.0f;
+                    g = pixels[src + 1] / 255.0f;
+                    b = pixels[src + 2] / 255.0f;
+                    a = pixels[src + 3] / 255.0f;
+                }
+                if (isBaseColor)
+                {
+                    const AZ::Color linearSrgb(r, g, b, a);
+                    const AZ::Color acescg = AZ::RPI::TransformColor(
+                        linearSrgb, AZ::RPI::ColorSpaceId::LinearSRGB, AZ::RPI::ColorSpaceId::ACEScg);
+                    r = AZ::GetClamp(acescg.GetR(), 0.0f, 1.0f);
+                    g = AZ::GetClamp(acescg.GetG(), 0.0f, 1.0f);
+                    b = AZ::GetClamp(acescg.GetB(), 0.0f, 1.0f);
+                    a = AZ::GetClamp(acescg.GetA(), 0.0f, 1.0f);
+                }
+                rgba[dst + 0] = static_cast<uint8_t>(AZ::GetClamp(r * 255.0f + 0.5f, 0.0f, 255.0f));
+                rgba[dst + 1] = static_cast<uint8_t>(AZ::GetClamp(g * 255.0f + 0.5f, 0.0f, 255.0f));
+                rgba[dst + 2] = static_cast<uint8_t>(AZ::GetClamp(b * 255.0f + 0.5f, 0.0f, 255.0f));
+                rgba[dst + 3] = static_cast<uint8_t>(AZ::GetClamp(a * 255.0f + 0.5f, 0.0f, 255.0f));
+            }
+        }
+
+        auto* imageSystem = AZ::RPI::ImageSystemInterface::Get();
+        if (imageSystem == nullptr)
+        {
+            error = "UploadAndBindMappedMaterialTexture: ImageSystemInterface is unavailable.";
+            return false;
+        }
+        AZ::Data::Instance<AZ::RPI::StreamingImagePool> pool = imageSystem->GetSystemStreamingPool();
+        if (!pool)
+        {
+            error = "UploadAndBindMappedMaterialTexture: system streaming image pool is unavailable.";
+            return false;
+        }
+
+        const AZ::Uuid imageId = AZ::Uuid::CreateRandom();
+        AZ::Data::Instance<AZ::RPI::StreamingImage> streamingImage = AZ::RPI::StreamingImage::CreateFromCpuData(
+            *pool.get(),
+            AZ::RHI::ImageDimension::Image2D,
+            AZ::RHI::Size(width, height, 1),
+            AZ::RHI::Format::R8G8B8A8_UNORM,
+            rgba.data(),
+            rgba.size(),
+            imageId);
+        if (!streamingImage)
+        {
+            error = "UploadAndBindMappedMaterialTexture: StreamingImage::CreateFromCpuData failed.";
+            return false;
+        }
+
+        // Bind the live Image instance (runtime CreateFromCpuData is not a catalog asset).
+        AZ::Data::Instance<AZ::RPI::Image> imageInstance = streamingImage;
+        if (!SetMaterialPropertyValue(
+                visual.entityId, *slotId, textureMapProperty, AZStd::any(imageInstance), error))
+        {
+            return false;
+        }
+        // Keep the corresponding useTexture switch ON; never turn it off for an upload.
+        if (!SetMaterialPropertyValue(
+                visual.entityId, *slotId, useTextureProperty, AZStd::any(true), error))
+        {
+            return false;
+        }
+
+        if (!m_runtimeUploadedTextureHold)
+        {
+            m_runtimeUploadedTextureHold = AZStd::make_unique<RuntimeUploadedTextureHold>();
+        }
+        m_runtimeUploadedTextureHold->images.push_back(streamingImage);
         return true;
     }
 
