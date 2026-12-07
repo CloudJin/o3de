@@ -310,6 +310,9 @@ namespace IsaacLabBridge::Host
 
         bool ReleaseOffscreenSharedExport(std::uint64_t captureId, AZStd::string& error);
 
+        //! Import deferred shared-export copy scopes for transient AOVs (called from IsaacLabOffscreenRTPass).
+        void FlushPendingSharedExportScopes(AZ::RHI::FrameGraphBuilder* frameGraphBuilder);
+
         //! Test / diagnostics: host tick thread, last callback thread, capture ids, discard counters.
         bool GetHostThreadInfo(HostThreadInfo& info, AZStd::string& error) const;
 

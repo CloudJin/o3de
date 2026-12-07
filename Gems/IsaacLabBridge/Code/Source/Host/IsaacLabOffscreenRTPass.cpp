@@ -7,6 +7,7 @@
  */
 
 #include <Host/IsaacLabOffscreenRTPass.h>
+#include <Host/NativeHost.h>
 
 #include <Atom/RHI.Reflect/ImageEnums.h>
 #include <Atom/RPI.Public/Pass/PassAttachment.h>
@@ -76,6 +77,9 @@ namespace IsaacLabBridge::Host
         params.m_scissorState = m_scissor;
         params.m_viewportState = m_viewport;
         AZ::RPI::ParentPass::FrameBeginInternal(params);
+        // After children have declared transient attachments for this frame, import any
+        // deferred DX12 shared-export copy scopes (motion/depth/seg/GBuffer AOVs).
+        NativeHost::Instance().FlushPendingSharedExportScopes(params.m_frameGraphBuilder);
     }
 
     bool IsaacLabOffscreenRTPass::CreateImportedOutputAttachment()

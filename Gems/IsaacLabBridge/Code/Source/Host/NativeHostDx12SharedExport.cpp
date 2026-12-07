@@ -15,6 +15,13 @@
 #include <Atom/RPI.Public/Pass/PassFilter.h>
 #include <Atom/RPI.Public/Pass/PassSystemInterface.h>
 #include <Atom/RPI.Reflect/Image/Image.h>
+#include <Atom/RHI/ScopeProducerFunction.h>
+#include <Atom/RHI/FrameGraphCompileContext.h>
+#include <Atom/RHI/FrameGraphExecuteContext.h>
+#include <Atom/RHI/FrameGraphInterface.h>
+#include <Atom/RHI/FrameGraphBuilder.h>
+#include <Atom/RHI/RHISystemInterface.h>
+#include <Atom/RHI/ImageScopeAttachment.h>
 
 #if defined(AZ_PLATFORM_WINDOWS)
 
@@ -24,6 +31,8 @@
 #include <RHI/Device.h>
 #include <RHI/Image.h>
 #include <RHI/MemoryView.h>
+#include <RHI/CommandList.h>
+#include <RHI/CommandListBase.h>
 
 #endif
 
@@ -40,6 +49,18 @@ namespace IsaacLabBridge
             HANDLE resourceHandle = nullptr;
             HANDLE fenceHandle = nullptr;
             bool released = false;
+            // Transient AOV path: schedule a frame-graph copy scope; actual CopyTextureRegion
+            // runs in Scope Execute while the Transient attachment is still valid. Poll only
+            // WaitForIdle + Signal (must not re-copy after the frame graph ends).
+            bool deferredTransient = false;
+            bool scopeImported = false;
+            bool blitRecorded = false;
+            AZ::RHI::AttachmentId attachmentId;
+            D3D12_PLACED_SUBRESOURCE_FOOTPRINT footprint{};
+            AZStd::shared_ptr<AZ::RHI::ScopeProducerFunctionNoData> scopeProducer;
+            // Filled in Scope Compile (ExecuteContext has no GetImage).
+            Microsoft::WRL::ComPtr<ID3D12Resource> compiledSource;
+            int compiledDeviceIndex = 0;
 
             void ReleaseHandles()
             {
@@ -84,16 +105,59 @@ namespace IsaacLabBridge
             SharedExportInfo& info,
             AZStd::string& error)
         {
-            AZStd::scoped_lock lock(m_offscreenMutex);
-            auto it = m_sharedExports.find(captureId);
-            if (it == m_sharedExports.end() || !it->second)
+            AZStd::shared_ptr<OffscreenSharedExportState> exportState;
             {
-                error = "shared export capture_id not found";
-                state = OffscreenReadbackState::Failed;
-                return false;
+                AZStd::scoped_lock lock(m_offscreenMutex);
+                auto it = m_sharedExports.find(captureId);
+                if (it == m_sharedExports.end() || !it->second)
+                {
+                    error = "shared export capture_id not found";
+                    state = OffscreenReadbackState::Failed;
+                    return false;
+                }
+                exportState = it->second;
             }
-            info = it->second->info;
-            state = info.state;
+
+#if defined(AZ_PLATFORM_WINDOWS)
+            // Transient blit already happened in Scope Execute (while IdBuffer/etc. was valid).
+            // Poll must not CopyTextureRegion again after the frame graph ends — that was the
+            // lifetime bug (aliased Transient memory looked like R16G16_FLOAT residue).
+            if (exportState->deferredTransient
+                && exportState->info.state == OffscreenReadbackState::Pending
+                && exportState->blitRecorded
+                && exportState->fence
+                && exportState->resource)
+            {
+                auto* device = AZ::RHI::RHISystemInterface::Get()->GetDevice();
+                if (!device)
+                {
+                    exportState->info.state = OffscreenReadbackState::Failed;
+                }
+                else
+                {
+                    device->WaitForIdle();
+                    const UINT64 fenceValue = exportState->info.fenceValue ? exportState->info.fenceValue : 1ull;
+                    // GPU work for this frame (including Execute-time blit) is done; CPU-signal the
+                    // shared fence so CUDA import can proceed.
+                    const HRESULT hr = exportState->fence->Signal(fenceValue);
+                    if (SUCCEEDED(hr))
+                    {
+                        exportState->info.fenceValue = fenceValue;
+                        exportState->info.state = OffscreenReadbackState::Success;
+                    }
+                    else
+                    {
+                        exportState->info.state = OffscreenReadbackState::Failed;
+                    }
+                }
+                exportState->compiledSource.Reset();
+            }
+#endif
+            {
+                AZStd::scoped_lock lock(m_offscreenMutex);
+                info = exportState->info;
+                state = info.state;
+            }
             return true;
         }
 
@@ -124,7 +188,32 @@ namespace IsaacLabBridge
             error = "DX12 shared export is a Windows NVIDIA experimental path and is not available on this platform";
             return false;
         }
+
+        void NativeHost::FlushPendingSharedExportScopes(AZ::RHI::FrameGraphBuilder* frameGraphBuilder)
+        {
+            AZ_UNUSED(frameGraphBuilder);
+        }
 #else
+
+        static DXGI_FORMAT ConvertRhiFormatToDxgi(AZ::RHI::Format format)
+        {
+            using F = AZ::RHI::Format;
+            switch (format)
+            {
+            case F::R8G8B8A8_UNORM: return DXGI_FORMAT_R8G8B8A8_UNORM;
+            case F::R8G8B8A8_UNORM_SRGB: return DXGI_FORMAT_R8G8B8A8_UNORM_SRGB;
+            case F::R16G16_FLOAT: return DXGI_FORMAT_R16G16_FLOAT;
+            case F::R16G16B16A16_FLOAT: return DXGI_FORMAT_R16G16B16A16_FLOAT;
+            case F::R10G10B10A2_UNORM: return DXGI_FORMAT_R10G10B10A2_UNORM;
+            case F::R32_FLOAT: return DXGI_FORMAT_R32_FLOAT;
+            case F::D32_FLOAT: return DXGI_FORMAT_D32_FLOAT;
+            case F::R32_UINT: return DXGI_FORMAT_R32_UINT;
+            case F::R32_SINT: return DXGI_FORMAT_R32_SINT;
+            default:
+                break;
+            }
+            return DXGI_FORMAT_UNKNOWN;
+        }
 
         static std::uint32_t ChannelCountForFormat(AZ::RHI::Format format)
         {
@@ -135,7 +224,12 @@ namespace IsaacLabBridge
             case F::R8G8B8A8_UNORM_SRGB:
             case F::R8G8B8A8_UINT:
             case F::R8G8B8A8_SNORM:
+            case F::R16G16B16A16_FLOAT:
                 return 4;
+            case F::R16G16_FLOAT:
+                return 2;
+            case F::R10G10B10A2_UNORM:
+                return 1; // packed uint32 per pixel; decode to float3 on device staging
             case F::R32_FLOAT:
             case F::R32_UINT:
             case F::R32_SINT:
@@ -286,19 +380,42 @@ namespace IsaacLabBridge
                 error = "shared export requires an image attachment";
                 return false;
             }
-            if (!attachment->m_importedResource)
+            AZ::RHI::Image* rhiImage = nullptr;
+            bool deferredTransient = false;
+            if (attachment->m_importedResource)
             {
-                error = "shared export fail-closed: attachment has no imported resource (transient-only attachments are unmeasured in this prototype)";
+                auto* attImage = static_cast<AZ::RPI::AttachmentImage*>(attachment->m_importedResource.get());
+                rhiImage = attImage ? attImage->GetRHIImage() : nullptr;
+                if (!rhiImage)
+                {
+                    error = "shared export fail-closed: imported attachment has no RHI image";
+                    return false;
+                }
+            }
+            else
+            {
+                // Transient AOVs (motion/depth/seg/GBuffer): schedule a frame-graph copy scope on
+                // the next OffscreenRT FrameBegin; Scope Execute performs CopyTextureRegion while
+                // the Transient attachment is still valid. Do not expand Atom public API.
+                deferredTransient = true;
+            }
+
+            AZ::RHI::ImageDescriptor imageDesc = attachment->m_descriptor.m_image;
+            if (rhiImage)
+            {
+                imageDesc = rhiImage->GetDescriptor();
+            }
+            if (imageDesc.m_format == AZ::RHI::Format::Unknown || imageDesc.m_size.m_width == 0 || imageDesc.m_size.m_height == 0)
+            {
+                // Descriptor may still be unresolved; force an Update like imported path consumers.
+                attachment->Update(true);
+                imageDesc = attachment->m_descriptor.m_image;
+            }
+            if (imageDesc.m_format == AZ::RHI::Format::Unknown || imageDesc.m_size.m_width == 0 || imageDesc.m_size.m_height == 0)
+            {
+                error = "shared export fail-closed: attachment image descriptor is unresolved";
                 return false;
             }
-            auto* attImage = static_cast<AZ::RPI::AttachmentImage*>(attachment->m_importedResource.get());
-            AZ::RHI::Image* rhiImage = attImage ? attImage->GetRHIImage() : nullptr;
-            if (!rhiImage)
-            {
-                error = "shared export fail-closed: imported attachment has no RHI image";
-                return false;
-            }
-            const AZ::RHI::ImageDescriptor imageDesc = rhiImage->GetDescriptor();
             if (imageDesc.m_multisampleState.m_samples != 1)
             {
                 error = AZStd::string::format(
@@ -307,25 +424,39 @@ namespace IsaacLabBridge
                 return false;
             }
 
-            AZ::RHI::Ptr<AZ::RHI::DeviceImage> deviceImage = rhiImage->GetDeviceImage(0);
-            if (!deviceImage)
+            AZ::RHI::Device* rhiDevicePtr = AZ::RHI::RHISystemInterface::Get()->GetDevice(0);
+            if (!rhiDevicePtr)
             {
-                error = "shared export fail-closed: no DeviceImage at device index 0";
+                error = "shared export fail-closed: RHI device 0 is null";
                 return false;
             }
-            auto& dx12Image = static_cast<AZ::DX12::Image&>(*deviceImage);
-            AZ::DX12::Memory* memory = dx12Image.GetMemoryView().GetMemory();
-            if (!memory)
+            AZ::RHI::Device& rhiDevice = *rhiDevicePtr;
+            ID3D12Resource* source = nullptr;
+            D3D12_RESOURCE_STATES srcState = D3D12_RESOURCE_STATE_COMMON;
+            if (!deferredTransient)
             {
-                error = "shared export fail-closed: DX12 image has no ID3D12Resource";
-                return false;
+                AZ::RHI::Ptr<AZ::RHI::DeviceImage> deviceImage = rhiImage->GetDeviceImage(0);
+                if (!deviceImage)
+                {
+                    error = "shared export fail-closed: no DeviceImage at device index 0";
+                    return false;
+                }
+                auto& dx12Image = static_cast<AZ::DX12::Image&>(*deviceImage);
+                AZ::DX12::Memory* memory = dx12Image.GetMemoryView().GetMemory();
+                if (!memory)
+                {
+                    error = "shared export fail-closed: DX12 image has no ID3D12Resource";
+                    return false;
+                }
+                source = memory;
+                // Conservative sync: wait for Atom work so the attachment is stable.
+                rhiDevice.WaitForIdle();
+                auto states = dx12Image.GetAttachmentStateByRange();
+                if (!states.empty())
+                {
+                    srcState = states.front().m_property;
+                }
             }
-            ID3D12Resource* source = memory;
-
-            AZ::RHI::Device& rhiDevice = deviceImage->GetDevice();
-            // Conservative sync: wait for Atom work so the attachment is stable.
-            // Overlap with the frame graph is deliberately unmeasured in this prototype.
-            rhiDevice.WaitForIdle();
             auto& dx12Device = static_cast<AZ::DX12::Device&>(rhiDevice);
             ID3D12Device* nativeDevice = dx12Device.GetDevice();
             if (!nativeDevice)
@@ -333,30 +464,32 @@ namespace IsaacLabBridge
                 error = "shared export fail-closed: DX12 device pointer is null";
                 return false;
             }
-            D3D12_COMMAND_QUEUE_DESC queueDesc{};
-            queueDesc.Type = D3D12_COMMAND_LIST_TYPE_DIRECT;
-            Microsoft::WRL::ComPtr<ID3D12CommandQueue> queue;
-            HRESULT hr = nativeDevice->CreateCommandQueue(&queueDesc, IID_PPV_ARGS(&queue));
-            if (FAILED(hr) || !queue)
-            {
-                error = AZStd::string::format(
-                    "CreateCommandQueue failed: HRESULT=0x%08X", static_cast<unsigned>(hr));
-                return false;
-            }
-
-            D3D12_RESOURCE_STATES srcState = D3D12_RESOURCE_STATE_COMMON;
-            auto states = dx12Image.GetAttachmentStateByRange();
-            if (!states.empty())
-            {
-                srcState = states.front().m_property;
-            }
-
-            D3D12_RESOURCE_DESC srcDesc = source->GetDesc();
             D3D12_PLACED_SUBRESOURCE_FOOTPRINT footprint{};
             UINT numRows = 0;
             UINT64 rowSizeInBytes = 0;
             UINT64 totalBytes = 0;
-            nativeDevice->GetCopyableFootprints(&srcDesc, 0, 1, 0, &footprint, &numRows, &rowSizeInBytes, &totalBytes);
+            HRESULT hr = S_OK;
+            if (source)
+            {
+                D3D12_RESOURCE_DESC srcDesc = source->GetDesc();
+                nativeDevice->GetCopyableFootprints(&srcDesc, 0, 1, 0, &footprint, &numRows, &rowSizeInBytes, &totalBytes);
+            }
+            else
+            {
+                D3D12_RESOURCE_DESC texDesc{};
+                texDesc.Dimension = D3D12_RESOURCE_DIMENSION_TEXTURE2D;
+                texDesc.Alignment = 0;
+                texDesc.Width = imageDesc.m_size.m_width;
+                texDesc.Height = imageDesc.m_size.m_height;
+                texDesc.DepthOrArraySize = 1;
+                texDesc.MipLevels = 1;
+                texDesc.Format = ConvertRhiFormatToDxgi(imageDesc.m_format);
+                texDesc.SampleDesc.Count = 1;
+                texDesc.SampleDesc.Quality = 0;
+                texDesc.Layout = D3D12_TEXTURE_LAYOUT_UNKNOWN;
+                texDesc.Flags = D3D12_RESOURCE_FLAG_NONE;
+                nativeDevice->GetCopyableFootprints(&texDesc, 0, 1, 0, &footprint, &numRows, &rowSizeInBytes, &totalBytes);
+            }
             if (totalBytes == 0)
             {
                 error = "shared export fail-closed: GetCopyableFootprints returned 0 bytes";
@@ -418,70 +551,83 @@ namespace IsaacLabBridge
                 return false;
             }
 
-            Microsoft::WRL::ComPtr<ID3D12CommandAllocator> allocator;
-            hr = nativeDevice->CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_DIRECT, IID_PPV_ARGS(&allocator));
-            if (FAILED(hr))
-            {
-                error = AZStd::string::format("CreateCommandAllocator failed: HRESULT=0x%08X", static_cast<unsigned>(hr));
-                return false;
-            }
-            Microsoft::WRL::ComPtr<ID3D12GraphicsCommandList> commandList;
-            hr = nativeDevice->CreateCommandList(
-                0, D3D12_COMMAND_LIST_TYPE_DIRECT, allocator.Get(), nullptr, IID_PPV_ARGS(&commandList));
-            if (FAILED(hr))
-            {
-                error = AZStd::string::format("CreateCommandList failed: HRESULT=0x%08X", static_cast<unsigned>(hr));
-                return false;
-            }
-
-            if (srcState != D3D12_RESOURCE_STATE_COPY_SOURCE)
-            {
-                D3D12_RESOURCE_BARRIER barrier{};
-                barrier.Type = D3D12_RESOURCE_BARRIER_TYPE_TRANSITION;
-                barrier.Transition.pResource = source;
-                barrier.Transition.Subresource = D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES;
-                barrier.Transition.StateBefore = srcState;
-                barrier.Transition.StateAfter = D3D12_RESOURCE_STATE_COPY_SOURCE;
-                commandList->ResourceBarrier(1, &barrier);
-            }
-
-            D3D12_TEXTURE_COPY_LOCATION srcLoc{};
-            srcLoc.pResource = source;
-            srcLoc.Type = D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX;
-            srcLoc.SubresourceIndex = 0;
-            D3D12_TEXTURE_COPY_LOCATION dstLoc{};
-            dstLoc.pResource = exportState->resource.Get();
-            dstLoc.Type = D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT;
-            dstLoc.PlacedFootprint = footprint;
-            commandList->CopyTextureRegion(&dstLoc, 0, 0, 0, &srcLoc, nullptr);
-
-            if (srcState != D3D12_RESOURCE_STATE_COPY_SOURCE)
-            {
-                D3D12_RESOURCE_BARRIER barrier{};
-                barrier.Type = D3D12_RESOURCE_BARRIER_TYPE_TRANSITION;
-                barrier.Transition.pResource = source;
-                barrier.Transition.Subresource = D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES;
-                barrier.Transition.StateBefore = D3D12_RESOURCE_STATE_COPY_SOURCE;
-                barrier.Transition.StateAfter = srcState;
-                commandList->ResourceBarrier(1, &barrier);
-            }
-
-            hr = commandList->Close();
-            if (FAILED(hr))
-            {
-                error = AZStd::string::format("command list Close failed: HRESULT=0x%08X", static_cast<unsigned>(hr));
-                return false;
-            }
-            ID3D12CommandList* lists[] = { commandList.Get() };
-            queue->ExecuteCommandLists(1, lists);
             const UINT64 fenceValue = 1;
-            hr = queue->Signal(exportState->fence.Get(), fenceValue);
-            if (FAILED(hr))
+            if (!deferredTransient)
             {
-                error = AZStd::string::format("queue Signal failed: HRESULT=0x%08X", static_cast<unsigned>(hr));
-                return false;
+                D3D12_COMMAND_QUEUE_DESC queueDesc{};
+                queueDesc.Type = D3D12_COMMAND_LIST_TYPE_DIRECT;
+                Microsoft::WRL::ComPtr<ID3D12CommandQueue> queue;
+                hr = nativeDevice->CreateCommandQueue(&queueDesc, IID_PPV_ARGS(&queue));
+                if (FAILED(hr) || !queue)
+                {
+                    error = AZStd::string::format(
+                        "CreateCommandQueue failed: HRESULT=0x%08X", static_cast<unsigned>(hr));
+                    return false;
+                }
+                Microsoft::WRL::ComPtr<ID3D12CommandAllocator> allocator;
+                hr = nativeDevice->CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_DIRECT, IID_PPV_ARGS(&allocator));
+                if (FAILED(hr))
+                {
+                    error = AZStd::string::format("CreateCommandAllocator failed: HRESULT=0x%08X", static_cast<unsigned>(hr));
+                    return false;
+                }
+                Microsoft::WRL::ComPtr<ID3D12GraphicsCommandList> commandList;
+                hr = nativeDevice->CreateCommandList(
+                    0, D3D12_COMMAND_LIST_TYPE_DIRECT, allocator.Get(), nullptr, IID_PPV_ARGS(&commandList));
+                if (FAILED(hr))
+                {
+                    error = AZStd::string::format("CreateCommandList failed: HRESULT=0x%08X", static_cast<unsigned>(hr));
+                    return false;
+                }
+
+                if (srcState != D3D12_RESOURCE_STATE_COPY_SOURCE)
+                {
+                    D3D12_RESOURCE_BARRIER barrier{};
+                    barrier.Type = D3D12_RESOURCE_BARRIER_TYPE_TRANSITION;
+                    barrier.Transition.pResource = source;
+                    barrier.Transition.Subresource = D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES;
+                    barrier.Transition.StateBefore = srcState;
+                    barrier.Transition.StateAfter = D3D12_RESOURCE_STATE_COPY_SOURCE;
+                    commandList->ResourceBarrier(1, &barrier);
+                }
+
+                D3D12_TEXTURE_COPY_LOCATION srcLoc{};
+                srcLoc.pResource = source;
+                srcLoc.Type = D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX;
+                srcLoc.SubresourceIndex = 0;
+                D3D12_TEXTURE_COPY_LOCATION dstLoc{};
+                dstLoc.pResource = exportState->resource.Get();
+                dstLoc.Type = D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT;
+                dstLoc.PlacedFootprint = footprint;
+                commandList->CopyTextureRegion(&dstLoc, 0, 0, 0, &srcLoc, nullptr);
+
+                if (srcState != D3D12_RESOURCE_STATE_COPY_SOURCE)
+                {
+                    D3D12_RESOURCE_BARRIER barrier{};
+                    barrier.Type = D3D12_RESOURCE_BARRIER_TYPE_TRANSITION;
+                    barrier.Transition.pResource = source;
+                    barrier.Transition.Subresource = D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES;
+                    barrier.Transition.StateBefore = D3D12_RESOURCE_STATE_COPY_SOURCE;
+                    barrier.Transition.StateAfter = srcState;
+                    commandList->ResourceBarrier(1, &barrier);
+                }
+
+                hr = commandList->Close();
+                if (FAILED(hr))
+                {
+                    error = AZStd::string::format("command list Close failed: HRESULT=0x%08X", static_cast<unsigned>(hr));
+                    return false;
+                }
+                ID3D12CommandList* lists[] = { commandList.Get() };
+                queue->ExecuteCommandLists(1, lists);
+                hr = queue->Signal(exportState->fence.Get(), fenceValue);
+                if (FAILED(hr))
+                {
+                    error = AZStd::string::format("queue Signal failed: HRESULT=0x%08X", static_cast<unsigned>(hr));
+                    return false;
+                }
+                rhiDevice.WaitForIdle();
             }
-            rhiDevice.WaitForIdle();
 
             const std::uint64_t newId = [&]()
             {
@@ -504,7 +650,7 @@ namespace IsaacLabBridge
             info.sampleCount = imageDesc.m_multisampleState.m_samples;
             info.format = imageDesc.m_format;
             info.aov = aov;
-            info.state = OffscreenReadbackState::Success;
+            info.state = deferredTransient ? OffscreenReadbackState::Pending : OffscreenReadbackState::Success;
             info.formatName = AZ::RHI::ToString(imageDesc.m_format);
             if (info.formatName.empty())
             {
@@ -512,11 +658,18 @@ namespace IsaacLabBridge
             }
             info.passHierarchy = hierarchy;
             info.slotName = slot;
-            info.attachmentPath = attPath;
+            info.attachmentPath = attPath.empty() ? attachment->GetAttachmentId().GetCStr() : attPath;
             info.byteCount = static_cast<size_t>(totalBytes);
             info.resourceHandle = static_cast<std::uint64_t>(reinterpret_cast<uintptr_t>(exportState->resourceHandle));
             info.fenceHandle = static_cast<std::uint64_t>(reinterpret_cast<uintptr_t>(exportState->fenceHandle));
             info.fenceValue = fenceValue;
+
+            exportState->deferredTransient = deferredTransient;
+            exportState->footprint = footprint;
+            if (deferredTransient)
+            {
+                exportState->attachmentId = attachment->GetAttachmentId();
+            }
 
             {
                 AZStd::scoped_lock lock(m_offscreenMutex);
@@ -524,6 +677,149 @@ namespace IsaacLabBridge
             }
             captureId = newId;
             return true;
+        }
+
+        void NativeHost::FlushPendingSharedExportScopes(AZ::RHI::FrameGraphBuilder* frameGraphBuilder)
+        {
+#if defined(AZ_PLATFORM_WINDOWS)
+            AZStd::vector<AZStd::shared_ptr<OffscreenSharedExportState>> pending;
+            {
+                AZStd::scoped_lock lock(m_offscreenMutex);
+                for (auto& kv : m_sharedExports)
+                {
+                    auto& st = kv.second;
+                    if (st && st->deferredTransient && !st->scopeImported
+                        && st->info.state == OffscreenReadbackState::Pending)
+                    {
+                        pending.push_back(st);
+                    }
+                }
+            }
+            if (pending.empty() || !frameGraphBuilder)
+            {
+                return;
+            }
+
+            for (auto& exportState : pending)
+            {
+                const AZ::RHI::AttachmentId attachmentId = exportState->attachmentId;
+                AZStd::weak_ptr<OffscreenSharedExportState> weak = exportState;
+                const AZ::Name scopeName = AZ::Name(AZStd::string::format(
+                    "IsaacLabSharedExport_%llu",
+                    static_cast<unsigned long long>(exportState->info.pin.captureId)));
+
+                exportState->scopeProducer = AZStd::make_shared<AZ::RHI::ScopeProducerFunctionNoData>(
+                    scopeName,
+                    // Prepare
+                    [weak, attachmentId](AZ::RHI::FrameGraphInterface frameGraph)
+                    {
+                        AZ::RHI::ImageScopeAttachmentDescriptor descriptor{ attachmentId };
+                        frameGraph.UseCopyAttachment(descriptor, AZ::RHI::ScopeAttachmentAccess::Read);
+                        frameGraph.SetEstimatedItemCount(1);
+                    },
+                    // Compile
+                    [weak, attachmentId](const AZ::RHI::FrameGraphCompileContext& context)
+                    {
+                        auto st = weak.lock();
+                        if (!st)
+                        {
+                            return;
+                        }
+                        const AZ::RHI::Image* image = context.GetImage(attachmentId);
+                        if (!image)
+                        {
+                            st->info.state = OffscreenReadbackState::Failed;
+                            st->compiledSource = nullptr;
+                            return;
+                        }
+                        const auto desc = image->GetDescriptor();
+                        st->info.width = desc.m_size.m_width;
+                        st->info.height = desc.m_size.m_height;
+                        st->info.format = desc.m_format;
+                        st->info.formatName = AZ::RHI::ToString(desc.m_format);
+                        st->info.channels = ChannelCountForFormat(desc.m_format);
+                        st->info.sampleCount = desc.m_multisampleState.m_samples;
+
+                        AZ::RHI::Ptr<AZ::RHI::DeviceImage> deviceImage = image->GetDeviceImage(0);
+                        if (!deviceImage)
+                        {
+                            st->info.state = OffscreenReadbackState::Failed;
+                            st->compiledSource = nullptr;
+                            return;
+                        }
+                        auto& dx12Image = static_cast<AZ::DX12::Image&>(*deviceImage);
+                        AZ::DX12::Memory* memory = dx12Image.GetMemoryView().GetMemory();
+                        st->compiledSource = memory ? static_cast<ID3D12Resource*>(memory) : nullptr;
+                        st->compiledDeviceIndex = 0;
+                        if (!st->compiledSource)
+                        {
+                            st->info.state = OffscreenReadbackState::Failed;
+                            return;
+                        }
+                        // Refresh copy footprint from the live DX12 resource so CUDA row pitch matches.
+                        auto& dx12Device = static_cast<AZ::DX12::Device&>(deviceImage->GetDevice());
+                        if (ID3D12Device* nativeDevice = dx12Device.GetDevice())
+                        {
+                            D3D12_RESOURCE_DESC srcDesc = st->compiledSource->GetDesc();
+                            D3D12_PLACED_SUBRESOURCE_FOOTPRINT footprint{};
+                            UINT numRows = 0;
+                            UINT64 rowSizeInBytes = 0;
+                            UINT64 totalBytes = 0;
+                            nativeDevice->GetCopyableFootprints(&srcDesc, 0, 1, 0, &footprint, &numRows, &rowSizeInBytes, &totalBytes);
+                            if (totalBytes > 0)
+                            {
+                                st->footprint = footprint;
+                                st->info.bytesPerRow = footprint.Footprint.RowPitch;
+                                st->info.byteCount = static_cast<size_t>(totalBytes);
+                            }
+                        }
+                    },
+                    // Execute: copy Transient pixels into the shared buffer NOW, while the
+                    // attachment is still valid for this frame graph. Covers motion/depth/seg/GBuffer
+                    // deferredTransient paths. Do not defer CopyTextureRegion to Poll.
+                    [weak, attachmentId](const AZ::RHI::FrameGraphExecuteContext& context)
+                    {
+                        AZ_UNUSED(attachmentId);
+                        auto st = weak.lock();
+                        if (!st || st->info.state == OffscreenReadbackState::Failed || !st->compiledSource || !st->resource)
+                        {
+                            return;
+                        }
+                        AZ::RHI::CommandList* rhiList = context.GetCommandList();
+                        if (!rhiList)
+                        {
+                            st->info.state = OffscreenReadbackState::Failed;
+                            return;
+                        }
+                        // Do not call FlushBarriers here: NativeHost does not link Atom DX12
+                        // CommandListBase.cpp; Atom flushes scope barriers before Execute.
+                        auto& dx12List = static_cast<AZ::DX12::CommandList&>(*rhiList);
+                        ID3D12GraphicsCommandList* cmd = dx12List.GetCommandList();
+                        if (!cmd)
+                        {
+                            st->info.state = OffscreenReadbackState::Failed;
+                            return;
+                        }
+                        // UseCopyAttachment(Read) already placed the Transient image in COPY_SOURCE
+                        // for this scope; do not re-transition (avoids fighting Atom barriers).
+                        D3D12_TEXTURE_COPY_LOCATION srcLoc{};
+                        srcLoc.pResource = st->compiledSource.Get();
+                        srcLoc.Type = D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX;
+                        srcLoc.SubresourceIndex = 0;
+                        D3D12_TEXTURE_COPY_LOCATION dstLoc{};
+                        dstLoc.pResource = st->resource.Get();
+                        dstLoc.Type = D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT;
+                        dstLoc.PlacedFootprint = st->footprint;
+                        cmd->CopyTextureRegion(&dstLoc, 0, 0, 0, &srcLoc, nullptr);
+                        st->blitRecorded = true;
+                    });
+
+                frameGraphBuilder->ImportScopeProducer(*exportState->scopeProducer);
+                exportState->scopeImported = true;
+            }
+#else
+            AZ_UNUSED(frameGraphBuilder);
+#endif
         }
 #endif
     }
@@ -561,6 +857,16 @@ namespace AZ
         Memory* MemoryView::GetMemory() const
         {
             return m_memoryAllocation.m_memory.get();
+        }
+
+        ID3D12GraphicsCommandList* CommandListBase::GetCommandList()
+        {
+            return m_commandList.Get();
+        }
+
+        const ID3D12GraphicsCommandList* CommandListBase::GetCommandList() const
+        {
+            return m_commandList.Get();
         }
     }
 }
