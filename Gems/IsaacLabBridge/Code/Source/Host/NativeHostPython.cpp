@@ -36,7 +36,7 @@ namespace
     {
         static const char* kwlist[] = {
             "engine_path", "project_path", "profile_bin_path", "project_build_path", "log_path",
-            "create_window", "headless_probe", nullptr
+            "create_window", "headless_probe", "rhi", nullptr
         };
         const char* enginePath = nullptr;
         const char* projectPath = nullptr;
@@ -45,10 +45,11 @@ namespace
         const char* logPath = "";
         int createWindow = 1;
         int headlessProbe = 0;
+        const char* rhiName = nullptr;
         if (!PyArg_ParseTupleAndKeywords(
                 args,
                 kwargs,
-                "sss|ss$pp:create",
+                "sss|ss$ppz:create",
                 const_cast<char**>(kwlist),
                 &enginePath,
                 &projectPath,
@@ -56,7 +57,8 @@ namespace
                 &projectBuildPath,
                 &logPath,
                 &createWindow,
-                &headlessProbe))
+                &headlessProbe,
+                &rhiName))
         {
             return false;
         }
@@ -74,6 +76,10 @@ namespace
         // Default remains windowed. headless_probe=True or create_window=False
         // selects the R04 windowless DX12 console-mode path only.
         params.createWindow = (createWindow != 0) && (headlessProbe == 0);
+        if (rhiName && rhiName[0] != '\0')
+        {
+            params.rhiName = rhiName;
+        }
         return true;
     }
 
@@ -439,7 +445,7 @@ namespace
             break;
         }
         return Py_BuildValue(
-            "{s:N,s:I,s:I,s:I,s:I,s:I,s:s,s:I,s:s,s:N,s:s,s:s,s:K,s:K,s:K,s:K}",
+            "{s:N,s:I,s:I,s:I,s:I,s:I,s:s,s:I,s:s,s:N,s:s,s:s,s:K,s:K,s:K,s:K,s:s,s:s,s:s}",
             "pin", pin,
             "width", info.width,
             "height", info.height,
@@ -455,7 +461,10 @@ namespace
             "byte_count", static_cast<unsigned long long>(info.byteCount),
             "resource_handle", static_cast<unsigned long long>(info.resourceHandle),
             "fence_handle", static_cast<unsigned long long>(info.fenceHandle),
-            "fence_value", static_cast<unsigned long long>(info.fenceValue));
+            "fence_value", static_cast<unsigned long long>(info.fenceValue),
+            "api_name", info.apiName.c_str(),
+            "memory_handle_type", info.memoryHandleType.c_str(),
+            "semaphore_handle_type", info.semaphoreHandleType.c_str());
     }
 
     PyObject* HostThreadInfoToDict(const IsaacLabBridge::Host::NativeHost::HostThreadInfo& info)

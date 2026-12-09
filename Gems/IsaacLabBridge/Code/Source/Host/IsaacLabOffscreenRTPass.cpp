@@ -13,6 +13,7 @@
 #include <Atom/RPI.Public/Pass/PassAttachment.h>
 #include <Atom/RPI.Public/Pass/PassUtils.h>
 #include <AzCore/Debug/Trace.h>
+#include <Atom/RHI/Factory.h>
 
 namespace IsaacLabBridge::Host
 {
@@ -87,7 +88,6 @@ namespace IsaacLabBridge::Host
         m_outputAttachment = aznew AZ::RPI::PassAttachment();
         m_outputAttachment->m_name = "RenderTarget";
         m_outputAttachment->ComputePathName(GetPathName());
-        m_outputAttachment->m_lifetime = AZ::RHI::AttachmentLifetimeType::Imported;
 
         AZ::RHI::ImageDescriptor outputImageDesc;
         outputImageDesc.m_bindFlags =
@@ -101,28 +101,71 @@ namespace IsaacLabBridge::Host
         m_outputAttachment->m_descriptor = outputImageDesc;
         m_ownedAttachments.push_back(m_outputAttachment);
 
+        // PTC-76 VULKAN_TRANSIENT_OUTPUT_V1: Vulkan shared-export copies into a separate
+        // exportable buffer; the Offscreen Output need not be an Imported persistent
+        // colorful RT. Use Transient (FrameGraph-owned) like Atom RenderToTexturePass so
+        // UseCopyAttachment does not pull a live Imported colorful target into copy scope.
+        // DX12 keeps Imported + UpdateImportedAttachmentImage for shared-handle export.
+        const bool vulkanRhi = AZ::RHI::Factory::Get().GetName() == AZ::Name("vulkan");
+        if (vulkanRhi)
+        {
+            m_outputAttachment->m_lifetime = AZ::RHI::AttachmentLifetimeType::Transient;
+            m_outputAttachment->m_importedResource = {};
+            AZ_Printf(
+                "IsaacLabOffscreenRTPass",
+                "VULKAN_TRANSIENT_OUTPUT_V1: Offscreen Output lifetime=Transient (not Imported)\n");
+        }
+        else
+        {
+            m_outputAttachment->m_lifetime = AZ::RHI::AttachmentLifetimeType::Imported;
+            // PTC-76: Imported lifetime requires m_importedResource BEFORE SetAttachment
+            // (PassAttachment.cpp:355 assert + type mismatch vs unified scope descriptor).
+            const AZ::RHI::ImageBindFlags bindFlags =
+                AZ::RHI::ImageBindFlags::Color |
+                AZ::RHI::ImageBindFlags::ShaderRead |
+                AZ::RHI::ImageBindFlags::CopyRead |
+                AZ::RHI::ImageBindFlags::CopyWrite;
+            if (!UpdateImportedAttachmentImage(m_outputAttachment, bindFlags, AZ::RHI::ImageAspectFlags::Color))
+            {
+                AZ_Error(
+                    "IsaacLabOffscreenRTPass",
+                    false,
+                    "UpdateImportedAttachmentImage failed for offscreen Output; leaving no imported resource");
+                m_outputAttachment->m_lifetime = AZ::RHI::AttachmentLifetimeType::Transient;
+                m_outputAttachment->m_importedResource = {};
+                return false;
+            }
+            if (!m_outputAttachment->m_importedResource)
+            {
+                AZ_Error(
+                    "IsaacLabOffscreenRTPass",
+                    false,
+                    "offscreen Output still lacks m_importedResource after UpdateImportedAttachmentImage");
+                m_outputAttachment->m_lifetime = AZ::RHI::AttachmentLifetimeType::Transient;
+                return false;
+            }
+        }
+
+        // NONRELEASE_FORENSIC_FIX_V1: PassAttachment.cpp:355/:368 — Imported without
+        // m_importedResource (or type mismatch vs unified scope) asserts then Device lost.
+        // Never SetAttachment an Imported Output lacking m_importedResource; demote to Transient
+        // (same as Vulkan VULKAN_TRANSIENT_OUTPUT_V1 intent). Do not pull type-mismatched live color.
+        if (m_outputAttachment->m_lifetime == AZ::RHI::AttachmentLifetimeType::Imported
+            && !m_outputAttachment->m_importedResource)
+        {
+            AZ_Printf(
+                "IsaacLabOffscreenRTPass",
+                "NONRELEASE_FORENSIC_FIX_V1: demote Imported→Transient before SetAttachment "
+                "(missing m_importedResource; avoids PassAttachment.cpp:355/:368)\n");
+            m_outputAttachment->m_lifetime = AZ::RHI::AttachmentLifetimeType::Transient;
+            m_outputAttachment->m_importedResource = {};
+        }
         AZ::RPI::PassAttachmentBinding outputBinding;
         outputBinding.m_name = "Output";
         outputBinding.m_slotType = AZ::RPI::PassSlotType::Output;
         outputBinding.m_scopeAttachmentUsage = AZ::RHI::ScopeAttachmentUsage::RenderTarget;
         outputBinding.SetAttachment(m_outputAttachment);
         AddAttachmentBinding(outputBinding);
-
-        const AZ::RHI::ImageBindFlags bindFlags =
-            AZ::RHI::ImageBindFlags::Color |
-            AZ::RHI::ImageBindFlags::ShaderRead |
-            AZ::RHI::ImageBindFlags::CopyRead |
-            AZ::RHI::ImageBindFlags::CopyWrite;
-        if (!UpdateImportedAttachmentImage(m_outputAttachment, bindFlags, AZ::RHI::ImageAspectFlags::Color))
-        {
-            AZ_Error(
-                "IsaacLabOffscreenRTPass",
-                false,
-                "UpdateImportedAttachmentImage failed for offscreen Output; leaving no imported resource");
-            m_outputAttachment->m_lifetime = AZ::RHI::AttachmentLifetimeType::Transient;
-            m_outputAttachment->m_importedResource = {};
-            return false;
-        }
         return true;
     }
 }
