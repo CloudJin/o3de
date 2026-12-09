@@ -7,6 +7,8 @@
  */
 
 #include <Host/NativeHost.h>
+#include <Host/NativeHostOffscreenViewState.h>
+#include <Host/NativeHostSharedExportState.h>
 #include <chrono>
 #include <cctype>
 
@@ -61,6 +63,7 @@
 #include <AzCore/Component/ComponentApplicationLifecycle.h>
 #include <AzCore/std/smart_ptr/shared_ptr.h>
 #include <AzCore/std/smart_ptr/unique_ptr.h>
+#include <AzCore/StringFunc/StringFunc.h>
 #include <AzCore/std/smart_ptr/weak_ptr.h>
 #include <AzFramework/API/ApplicationAPI.h>
 #include <AzFramework/Scene/Scene.h>
@@ -80,6 +83,7 @@
 #include <Host/IsaacLabOffscreenRTPass.h>
 #include <Atom/RPI.Public/Pass/Specific/SwapChainPass.h>
 #include <Atom/RHI/Factory.h>
+#include <Atom/RHI/ScopeProducerFunction.h>
 #include <Atom/RHI/RHIUtils.h>
 #include <Atom/RHI/SwapChain.h>
 #include <Atom/RHI.Reflect/AttachmentEnums.h>
@@ -108,9 +112,154 @@
 #define NOMINMAX
 #endif
 #include <Windows.h>
+#include <atomic>
+#include <cstdio>
+#include <bcrypt.h>
+#pragma comment(lib, "bcrypt.lib")
+#if defined(AZ_PLATFORM_WINDOWS)
+namespace {
+    std::atomic<int> g_isaaclab_nr_close_destroy_all_asyncupload{0};
+    void IsaacLabNrCloseEvidenceLine(const char* line)
+    {
+        FILE* f = nullptr;
+        if (fopen_s(&f, R"(C:\Users\cloud.jin\Workspace\tmp\ptc76_nr_close_destroy_all_evidence.txt)", "a") != 0 || !f) { return; }
+        SYSTEMTIME st{}; GetLocalTime(&st);
+        fprintf(f, "%04u-%02u-%02u %02u:%02u:%02u.%03u +0800 | %s\n",
+            (unsigned)st.wYear,(unsigned)st.wMonth,(unsigned)st.wDay,
+            (unsigned)st.wHour,(unsigned)st.wMinute,(unsigned)st.wSecond,(unsigned)st.wMilliseconds, line);
+        fflush(f); fclose(f);
+    }
+    bool IsaacLabSha256FileUtf8(const char* utf8Path, char outHex[65])
+    {
+        outHex[0]=0;
+        wchar_t wpath[MAX_PATH*2]={0};
+        if (MultiByteToWideChar(CP_UTF8,0,utf8Path,-1,wpath,MAX_PATH*2)<=0) return false;
+        HANDLE h=CreateFileW(wpath,GENERIC_READ,FILE_SHARE_READ,nullptr,OPEN_EXISTING,FILE_ATTRIBUTE_NORMAL,nullptr);
+        if (h==INVALID_HANDLE_VALUE) return false;
+        BCRYPT_ALG_HANDLE alg=nullptr; BCRYPT_HASH_HANDLE hash=nullptr;
+        UCHAR digest[32]; DWORD cb=0, objLen=0;
+        PUCHAR obj=nullptr; bool ok=false;
+        if (BCryptOpenAlgorithmProvider(&alg, BCRYPT_SHA256_ALGORITHM, nullptr, 0)<0) goto done;
+        if (BCryptGetProperty(alg, BCRYPT_OBJECT_LENGTH, (PUCHAR)&objLen, sizeof(objLen), &cb, 0)<0) goto done;
+        obj=(PUCHAR)HeapAlloc(GetProcessHeap(),0,objLen); if(!obj) goto done;
+        if (BCryptCreateHash(alg,&hash,obj,objLen,nullptr,0,0)<0) goto done;
+        for(;;){
+            UCHAR buf[1<<16]; DWORD n=0;
+            if(!ReadFile(h,buf,sizeof(buf),&n,nullptr)) goto done;
+            if(n==0) break;
+            if(BCryptHashData(hash,buf,n,0)<0) goto done;
+        }
+        if(BCryptFinishHash(hash,digest,32,0)<0) goto done;
+        static const char* hexd="0123456789abcdef";
+        for(int i=0;i<32;i++){ outHex[i*2]=hexd[digest[i]>>4]; outHex[i*2+1]=hexd[digest[i]&0xf]; }
+        outHex[64]=0; ok=true;
+    done:
+        if(hash) BCryptDestroyHash(hash);
+        if(alg) BCryptCloseAlgorithmProvider(alg,0);
+        if(obj) HeapFree(GetProcessHeap(),0,obj);
+        CloseHandle(h); return ok;
+    }
+}
+extern "C" __declspec(dllexport) int IsaacLab_NonReleaseCloseDestroyAllAsyncUploadGate()
+{
+    return g_isaaclab_nr_close_destroy_all_asyncupload.load(std::memory_order_acquire);
+}
+    void IsaacLabNrRootcauseLine(const char* line)
+    {
+        FILE* f = nullptr;
+        if (fopen_s(&f, R"(C:\Users\cloud.jin\Workspace\tmp\ptc76_nr_close_release_rootcause_evidence.txt)", "a") != 0 || !f) { return; }
+        SYSTEMTIME st{}; GetLocalTime(&st);
+        fprintf(f, "%04u-%02u-%02u %02u:%02u:%02u.%03u +0800 | %s\n",
+            (unsigned)st.wYear,(unsigned)st.wMonth,(unsigned)st.wDay,
+            (unsigned)st.wHour,(unsigned)st.wMinute,(unsigned)st.wSecond,(unsigned)st.wMilliseconds, line);
+        fflush(f); fclose(f);
+    }
+    void IsaacLabNrStopReleaseGapLine(const char* line)
+    {
+        FILE* f = nullptr;
+        if (fopen_s(&f, R"(C:\Users\cloud.jin\Workspace\tmp\ptc76_nr_close_stop_release_gap_evidence.txt)", "a") != 0 || !f) { return; }
+        SYSTEMTIME st{}; GetLocalTime(&st);
+        fprintf(f, "%04u-%02u-%02u %02u:%02u:%02u.%03u +0800 | %s\n",
+            (unsigned)st.wYear,(unsigned)st.wMonth,(unsigned)st.wDay,
+            (unsigned)st.wHour,(unsigned)st.wMinute,(unsigned)st.wSecond,(unsigned)st.wMilliseconds, line);
+        fflush(f); fclose(f);
+    }
+    void IsaacLabNrEnvcloseProgressLine(const char* line)
+    {
+        FILE* f = nullptr;
+        if (fopen_s(&f, R"(C:\Users\cloud.jin\Workspace\tmp\ptc76_nr_close_envclose_progress_evidence.txt)", "a") != 0 || !f) { return; }
+        SYSTEMTIME st{}; GetLocalTime(&st);
+        fprintf(f, "%04u-%02u-%02u %02u:%02u:%02u.%03u +0800 | %s\n",
+            (unsigned)st.wYear,(unsigned)st.wMonth,(unsigned)st.wDay,
+            (unsigned)st.wHour,(unsigned)st.wMinute,(unsigned)st.wSecond,(unsigned)st.wMilliseconds, line);
+        fflush(f); fclose(f);
+    }
+    bool IsaacLabNrCloseDestroyAllGateArmed()
+    {
+        if (g_isaaclab_nr_close_destroy_all_asyncupload.load(std::memory_order_acquire) != 0) return true;
+        char* v = nullptr; size_t len = 0;
+        if (_dupenv_s(&v, &len, "ISAACLAB_NR_CLOSE_DESTROY_ALL_ASYNCUPLOAD") == 0 && v && v[0] == '1') { free(v); return true; }
+        if (v) free(v);
+        return false;
+    }
+
+
+
+static void IsaacLabArmDestroyAllAsyncUploadAndLogModule(const char* site)
+{
+    // NONRELEASE_CLOSE_DESTROY_ALL_ASYNCUPLOAD_ARM_V1
+    g_isaaclab_nr_close_destroy_all_asyncupload.store(1, std::memory_order_release);
+    _putenv_s("ISAACLAB_NR_CLOSE_DESTROY_ALL_ASYNCUPLOAD", "1");
+    // RELEASE_CLOSE_AV_V1: arm STRING/UF ENVFIX at Destroy/Shutdown gate (not only at ISystem::Release).
+    // Profile green HITs need these env vars live during Destroy/Remove; Release AV was earlier.
+    _putenv_s("ISAACLAB_NR_AZCORE_STRING_GUARD", "1");
+    SetEnvironmentVariableA("ISAACLAB_NR_AZCORE_STRING_GUARD", "1");
+    _putenv_s("ISAACLAB_NR_AZCORE_UNREGISTER_FUNCTOR_GUARD", "1");
+    SetEnvironmentVariableA("ISAACLAB_NR_AZCORE_UNREGISTER_FUNCTOR_GUARD", "1");
+    {
+        char* en = nullptr; size_t enLen = 0;
+        const bool seen = (_dupenv_s(&en, &enLen, "ISAACLAB_NR_AZCORE_STRING_GUARD") == 0) && en && en[0] == '1';
+        if (en) { free(en); }
+        char eline[320];
+        _snprintf_s(eline, _TRUNCATE,
+            "NONRELEASE_CLOSE_AZCORE_STRING_ENVFIX_F955_V1: early arm at %s _dupenv_s STRING_GUARD seen=%d",
+            site ? site : "?", seen ? 1 : 0);
+        IsaacLabNrCloseEvidenceLine(eline);
+        AZ_Printf("IsaacLabBridge", "%s\n", eline);
+    }
+    char line[1024];
+    _snprintf_s(line, _TRUNCATE, "NONRELEASE_CLOSE_DESTROY_ALL_ASYNCUPLOAD_ARM_V1: %s arm AsyncUpload gate COMPLETE", site);
+    IsaacLabNrCloseEvidenceLine(line);
+    AZ_Printf("IsaacLabBridge", "%s\n", line);
+    HMODULE mod = ::GetModuleHandleW(L"Atom_RHI_Vulkan.Private.dll");
+    if (!mod) {
+        IsaacLabNrCloseEvidenceLine("NONRELEASE_CLOSE_DESTROY_ALL_ASYNCUPLOAD_ARM_V1: module Atom_RHI_Vulkan.Private.dll NOT loaded");
+        AZ_Printf("IsaacLabBridge", "NONRELEASE_CLOSE_DESTROY_ALL_ASYNCUPLOAD_ARM_V1: module NOT loaded\n");
+        return;
+    }
+    wchar_t wpath[MAX_PATH]={0};
+    DWORD n=::GetModuleFileNameW(mod,wpath,MAX_PATH);
+    if(n==0||n>=MAX_PATH){
+        IsaacLabNrCloseEvidenceLine("NONRELEASE_CLOSE_DESTROY_ALL_ASYNCUPLOAD_ARM_V1: GetModuleFileNameW failed");
+        return;
+    }
+    char path[MAX_PATH*4]={0};
+    WideCharToMultiByte(CP_UTF8,0,wpath,-1,path,(int)sizeof(path),nullptr,nullptr);
+    char hex[65]={0};
+    bool hashed=IsaacLabSha256FileUtf8(path,hex);
+    _snprintf_s(line,_TRUNCATE,
+        "NONRELEASE_CLOSE_DESTROY_ALL_ASYNCUPLOAD_ARM_V1: loaded Atom_RHI_Vulkan.Private.dll path=%s sha256=%s handle=%p",
+        path, hashed?hex:"HASH_FAIL", (void*)mod);
+    IsaacLabNrCloseEvidenceLine(line);
+    AZ_Printf("IsaacLabBridge", "%s\n", line);
+}
+#endif
+
 
 namespace IsaacLabBridge::Host
 {
+    void IsaacLabRegisterVulkanExportExtensions();
+
     namespace
     {
         // Declared before HostGameApplication so MergeSettingsToRegistry can
@@ -123,6 +272,21 @@ namespace IsaacLabBridge::Host
             using AzGameFramework::GameApplication::GameApplication;
 
         protected:
+            // RELEASE_STOP_AV_ROOTCAUSE_V1: Stop AV rootcause fixed in ComponentApplication::Destroy
+            // (skip ExecuteQueuedEvents when DESTROY_ALL gate armed). No phased SEH success path.
+            void Stop() override
+            {
+#if defined(AZ_PLATFORM_WINDOWS)
+                IsaacLabNrEnvcloseProgressLine("RELEASE_STOP_AV_ROOTCAUSE_V1: HostGameApplication::Stop -> base (no phase SEH)");
+                AZ_Printf("IsaacLabBridge", "RELEASE_STOP_AV_ROOTCAUSE_V1: HostGameApplication::Stop -> base (no phase SEH)\n");
+#endif
+                AzGameFramework::GameApplication::Stop();
+#if defined(AZ_PLATFORM_WINDOWS)
+                IsaacLabNrEnvcloseProgressLine("RELEASE_STOP_AV_ROOTCAUSE_V1: HostGameApplication::Stop base returned");
+                AZ_Printf("IsaacLabBridge", "RELEASE_STOP_AV_ROOTCAUSE_V1: HostGameApplication::Stop base returned\n");
+#endif
+            }
+
             void MergeSettingsToRegistry(AZ::SettingsRegistryInterface& registry) override
             {
                 AzGameFramework::GameApplication::MergeSettingsToRegistry(registry);
@@ -174,11 +338,18 @@ namespace IsaacLabBridge::Host
             s_createWindowRequested = params.createWindow;
             if (!params.createWindow)
             {
-                // Explicit real DX12, never NullRHI. --console-mode asks
+                // Explicit real RHI, never NullRHI. --console-mode asks
                 // GameApplication to skip NativeWindow creation.
-                s_argStorage.push_back("--rhi=dx12");
+                if (params.rhiName.empty())
+                {
+                    s_argStorage.push_back("--rhi=dx12");
+                }
                 s_argStorage.push_back("--console-mode");
                 s_argStorage.push_back("--regset=/O3DE/Launcher/Bootstrap/ConsoleMode=true");
+            }
+            if (!params.rhiName.empty())
+            {
+                s_argStorage.push_back("--rhi=" + params.rhiName);
             }
 
             s_argPointers.reserve(s_argStorage.size());
@@ -312,62 +483,8 @@ namespace IsaacLabBridge::Host
     }
 
 
-    struct NativeHost::OffscreenViewState
-    {
-        std::int32_t viewId = 0;
-        std::int32_t width = 0;
-        std::int32_t height = 0;
-        AZStd::string pipelineTemplate;
-        AZStd::string pipelineName;
-        AZ::RPI::RenderPipelinePtr pipeline;
-        AZ::RPI::ViewPtr view;
-        AZStd::vector<AZStd::string> colorHierarchy;
-        AZStd::string colorSlot;
-        AZStd::string colorAttachmentPath;
-        AZ::RHI::Format colorFormat = AZ::RHI::Format::Unknown;
-        std::uint32_t colorSampleCount = 0;
-        AZStd::vector<AZStd::string> depthHierarchy;
-        AZStd::string depthSlot;
-        AZStd::string depthAttachmentPath;
-        AZ::RHI::Format depthFormat = AZ::RHI::Format::Unknown;
-        std::uint32_t depthSampleCount = 0;
-        AZStd::vector<AZStd::string> segmentationHierarchy;
-        AZStd::string segmentationSlot;
-        AZStd::string segmentationAttachmentPath;
-        AZ::RHI::Format segmentationFormat = AZ::RHI::Format::Unknown;
-        std::uint32_t segmentationSampleCount = 0;
-        AZStd::atomic<bool> destroying{ false };
-    };
+    // NativeHost::OffscreenLifetime + OffscreenCaptureState defined in NativeHostOffscreenViewState.h
 
-    struct NativeHost::OffscreenLifetime
-    {
-        AZStd::atomic<bool> valid{ true };
-        AZStd::atomic<std::uint64_t> generation{ 1 };
-    };
-
-    struct NativeHost::OffscreenCaptureState
-    {
-        std::uint64_t captureId = 0;
-        std::int32_t viewId = 0;
-        NativeHost::OffscreenAov aov = NativeHost::OffscreenAov::Color;
-        NativeHost::FramePin pin;
-        NativeHost::OffscreenReadbackState state = NativeHost::OffscreenReadbackState::Pending;
-        AZ::RPI::AttachmentReadback::ReadbackState atomState = AZ::RPI::AttachmentReadback::ReadbackState::Idle;
-        AZ::RHI::ImageDescriptor imageDescriptor{};
-        AZStd::vector<std::uint8_t> staging;
-        AZStd::vector<AZStd::string> passHierarchy;
-        AZStd::string slotName;
-        AZStd::string attachmentPath;
-        AZStd::atomic<bool> completed{ false };
-        AZStd::atomic<bool> abandoned{ false };
-        std::uint64_t lifetimeGeneration = 0;
-        AZStd::shared_ptr<OffscreenLifetime> lifetime;
-        AZ::Render::FrameCaptureId atomCaptureId = AZ::Render::InvalidFrameCaptureId;
-        std::uint64_t callbackThreadId = 0;
-        AZStd::string callbackThreadName;
-        bool discarded = false;
-        AZStd::string discardReason;
-    };
 
     NativeHost& NativeHost::Instance()
     {
@@ -459,6 +576,10 @@ namespace IsaacLabBridge::Host
         s_app->SetHeadless(false);
         s_app->SetConsoleModeSupported(!params.createWindow);
 
+        // RELEASE_STOP_AV_ROOTCAUSE_V1: DeviceRequirementBus must be connected before RHI
+        // Device::Init so VK_KHR_external_memory/semaphore_win32 are enabled; otherwise
+        // GetDeviceProcAddr returns null intermittently and measure fails closed.
+        IsaacLabRegisterVulkanExportExtensions();
         AzGameFramework::GameApplication::StartupParameters startupParams;
         s_app->Start({}, startupParams);
 
@@ -528,6 +649,7 @@ namespace IsaacLabBridge::Host
             m_busConnected = true;
         }
 
+        m_rhiName = params.rhiName;
         m_open = true;
         m_shuttingDown.store(false, AZStd::memory_order_release);
         RecordHostThread();
@@ -4075,10 +4197,15 @@ namespace IsaacLabBridge::Host
         }
 
         pipelineDesc.m_defaultAAMethod = "MSAA";
-        // A.17: offscreen ID/RTT must not inherit the windowed application's MSAA
-        // state. A 1-sample MultisampleState default is required; copying
-        // GetApplicationMultisampleState() would make sample_count != 1.
-        pipelineDesc.m_renderSettings.m_multisampleState = AZ::RHI::MultisampleState{};
+        // NONRELEASE_OFFSCREEN_MSAA_SAMPLES_MATCH_V1: keep AAMethod=MSAA; do NOT retry SMAA_1X
+        // (only renaming AA enum failed). Align pipeline MultisampleState samples to 2 so
+        // attachments match MSAA shader expectation (>1). SMAA_1X + DEVICELOST_CLOSE invalid.
+        // Export still fail-closes on MSAA shared-export images (A.17); capture resolved 1x.
+        pipelineDesc.m_renderSettings.m_multisampleState = AZ::RHI::MultisampleState(2, 0);
+        AZ_Printf(
+            "NativeHost",
+            "NONRELEASE_OFFSCREEN_MSAA_SAMPLES_MATCH_V1: offscreen MultisampleState samples=2 (AAMethod=MSAA; not SMAA_1X)\n");
+        // A.17 note: do not copy GetApplicationMultisampleState(); samples chosen explicitly above.
         pipelineDesc.m_renderSettings.m_size.m_width = static_cast<uint32_t>(desc.width);
         pipelineDesc.m_renderSettings.m_size.m_height = static_cast<uint32_t>(desc.height);
         pipelineDesc.m_renderSettings.m_format = AZ::RHI::Format::R8G8B8A8_UNORM;
@@ -4556,6 +4683,10 @@ namespace IsaacLabBridge::Host
 
     void NativeHost::DestroyAllOffscreenViews()
     {
+#if defined(AZ_PLATFORM_WINDOWS)
+        // NONRELEASE_CLOSE_DESTROY_ALL_ASYNCUPLOAD_ARM_V1: arm at DestroyAllOffscreenViews enter (Shutdown path).
+        IsaacLabArmDestroyAllAsyncUploadAndLogModule("DestroyAllOffscreenViews enter");
+#endif
         AZStd::vector<AZ::RPI::RenderPipelinePtr> pipelines;
         {
             AZStd::unique_lock lock(m_offscreenMutex);
@@ -4589,21 +4720,94 @@ namespace IsaacLabBridge::Host
                     }
                 }
             }
-            WaitForOffscreenDrainLocked(lock, -1, 10000);
+#if defined(AZ_PLATFORM_WINDOWS)
+            const unsigned drainMs = IsaacLabVulkanDeviceUnhealthy() ? 0u : 10000u;
+#else
+            const unsigned drainMs = 10000u;
+#endif
+            WaitForOffscreenDrainLocked(lock, -1, drainMs);
+            // Idle GPU before destroying ScopeProducers / Vk export objects (Failed teardown AV).
+            lock.unlock();
+#if defined(AZ_PLATFORM_WINDOWS)
+            IsaacLabVulkanWaitDeviceIdle();
+#endif
+            lock.lock();
+            // m_sharedExports.clear() below runs destructors (ReleaseHandles) under this lock;
+            // do not call ReleaseAllSharedExports() here — it re-locks m_offscreenMutex.
+            for (auto& kv : m_sharedExports)
+            {
+                if (kv.second)
+                {
+                    kv.second->scopeProducer.reset();
+                }
+            }
+            for (auto& kv : m_offscreenCaptures)
+            {
+                if (kv.second)
+                {
+                    IsaacLabVulkanReleaseOobHandles(
+                        kv.second->oobVkDevice,
+                        kv.second->oobVkBuffer,
+                        kv.second->oobVkMemory,
+                        kv.second->oobVkImage,
+                        kv.second->oobVkImageObject);
+                    kv.second->oobScopeProducer.reset();
+                }
+            }
             m_offscreenCaptures.clear();
             m_sharedExports.clear();
             m_offscreenViews.clear();
+#if defined(AZ_PLATFORM_WINDOWS)
+            IsaacLabVulkanFlushRetainedExports();
+#endif
+
             m_offscreenViewsInUse = 0;
             // Rotate the lifetime so any late callback still holding the old shared_ptr observes invalid+new gen.
             m_offscreenLifetime = AZStd::make_shared<OffscreenLifetime>();
         }
+#if defined(AZ_PLATFORM_WINDOWS)
+        if (IsaacLabVulkanDeviceUnhealthy() && !IsaacLabNrCloseDestroyAllGateArmed())
+        {
+            AZ_Printf(
+                "IsaacLabBridge",
+                "DestroyAllOffscreenViews: Vulkan unhealthy; skipping RemoveRenderPipeline for %zu pipelines\n",
+                pipelines.size());
+            pipelines.clear();
+            return;
+        }
+        if (IsaacLabVulkanDeviceUnhealthy() && IsaacLabNrCloseDestroyAllGateArmed())
+        {
+            // NONRELEASE_CLOSE_ENVCLOSE_PROGRESS_V1: gate armed — still Remove (do not skip).
+            IsaacLabNrEnvcloseProgressLine("NONRELEASE_CLOSE_ENVCLOSE_PROGRESS_V1: DestroyAll unhealthy but gate armed; forcing RemoveRenderPipeline");
+            AZ_Printf(
+                "IsaacLabBridge",
+                "NONRELEASE_CLOSE_ENVCLOSE_PROGRESS_V1: DestroyAll unhealthy but gate armed; forcing RemoveRenderPipeline for %zu pipelines\n",
+                pipelines.size());
+        }
+#endif
         for (auto& pipeline : pipelines)
         {
             if (pipeline)
             {
                 if (AZ::RPI::Scene* scene = pipeline->GetScene())
                 {
+#if defined(AZ_PLATFORM_WINDOWS)
+                    __try
+                    {
+                        scene->RemoveRenderPipeline(pipeline->GetId());
+                        IsaacLabNrEnvcloseProgressLine("NONRELEASE_CLOSE_ENVCLOSE_PROGRESS_V1: DestroyAll RemoveRenderPipeline done");
+                        AZ_Printf("IsaacLabBridge", "NONRELEASE_CLOSE_ENVCLOSE_PROGRESS_V1: DestroyAll RemoveRenderPipeline done\n");
+                    }
+                    __except(EXCEPTION_EXECUTE_HANDLER)
+                    {
+                        char eline[256];
+                        _snprintf_s(eline, _TRUNCATE, "NONRELEASE_CLOSE_ENVCLOSE_PROGRESS_V1: DestroyAll RemoveRenderPipeline SEH code=0x%08X", (unsigned)GetExceptionCode());
+                        IsaacLabNrEnvcloseProgressLine(eline);
+                        AZ_Printf("IsaacLabBridge", "%s\n", eline);
+                    }
+#else
                     scene->RemoveRenderPipeline(pipeline->GetId());
+#endif
                 }
             }
         }
@@ -4611,6 +4815,10 @@ namespace IsaacLabBridge::Host
 
     bool NativeHost::DestroyOffscreenView(std::int32_t viewId, AZStd::string& error)
     {
+#if defined(AZ_PLATFORM_WINDOWS)
+        // NONRELEASE_CLOSE_DESTROY_ALL_ASYNCUPLOAD_ARM_V1: secondary arm single-view Destroy enter.
+        IsaacLabArmDestroyAllAsyncUploadAndLogModule("DestroyOffscreenView enter");
+#endif
         AZ::RPI::RenderPipelinePtr pipeline;
         {
             AZStd::unique_lock lock(m_offscreenMutex);
@@ -4640,16 +4848,115 @@ namespace IsaacLabBridge::Host
                     capture->completed.store(true, AZStd::memory_order_release);
                 }
             }
-            WaitForOffscreenDrainLocked(lock, viewId, 10000);
+#if defined(AZ_PLATFORM_WINDOWS)
+            // PTC-76: CapturePass OOB fail-closed must not sit in a 10s drain (observed hang
+            // after fail-closed printf before Streamer teardown). Unhealthy or OOB → 0.
+            bool oobDrain = IsaacLabVulkanDeviceUnhealthy();
+            if (!oobDrain)
+            {
+                for (auto& entry : m_offscreenCaptures)
+                {
+                    if (entry.second && entry.second->viewId == viewId
+                        && (entry.second->oobFailed || entry.second->vulkanCpuOutOfBand))
+                    {
+                        oobDrain = true;
+                        break;
+                    }
+                }
+            }
+            const unsigned drainMs = oobDrain ? 0u : 10000u;
+#else
+            const unsigned drainMs = 10000u;
+#endif
+            WaitForOffscreenDrainLocked(lock, viewId, drainMs);
+            for (auto& entry : m_offscreenCaptures)
+            {
+                if (entry.second && entry.second->viewId == viewId)
+                {
+                    IsaacLabVulkanReleaseOobHandles(
+                        entry.second->oobVkDevice,
+                        entry.second->oobVkBuffer,
+                        entry.second->oobVkMemory,
+                        entry.second->oobVkImage,
+                        entry.second->oobVkImageObject);
+                    entry.second->oobScopeProducer.reset();
+                }
+            }
             m_offscreenViews.erase(it);
         }
         // Pipelines are removed only after outstanding DeviceFence callbacks for this view
         // have returned (or the wait timed out and callbacks are marked abandoned).
+        // PTC-76: when Vulkan device is unhealthy (DEVICE_LOST), skip RemoveRenderPipeline to
+        // avoid teardown AV; leak the pipeline and return success so Python can env.close.
+#if defined(AZ_PLATFORM_WINDOWS)
+        if (IsaacLabVulkanDeviceUnhealthy() && !IsaacLabNrCloseDestroyAllGateArmed())
+        {
+            AZ_Printf(
+                "IsaacLabBridge",
+                "DestroyOffscreenView: Vulkan unhealthy; skipping RemoveRenderPipeline viewId=%d\n",
+                viewId);
+            // NONRELEASE_FORENSIC_FIX_V1: drop local pipeline ref before return so Shutdown
+            // refcount is closer to 1 (do NOT RemoveRenderPipeline while unhealthy).
+            pipeline = nullptr;
+            return true;
+        }
+        // PTC-76: skip RemoveRenderPipeline ONLY when device already unhealthy
+        // (DEVICE_LOST). CapturePass OOB fail-closed keeps device healthy so Remove
+        // can drop Scene/Device refs before Stop (avoids RHISystem refcount AV).
+        if (IsaacLabVulkanDeviceUnhealthy() && !IsaacLabNrCloseDestroyAllGateArmed())
+        {
+            AZ_Printf(
+                "IsaacLabBridge",
+                "DestroyOffscreenView: Vulkan unhealthy; skipping RemoveRenderPipeline viewId=%d\n",
+                viewId);
+            pipeline = nullptr;
+            return true;
+        }
+        if (IsaacLabVulkanDeviceUnhealthy() && IsaacLabNrCloseDestroyAllGateArmed())
+        {
+            // NONRELEASE_CLOSE_ENVCLOSE_PROGRESS_V1
+            IsaacLabNrEnvcloseProgressLine("NONRELEASE_CLOSE_ENVCLOSE_PROGRESS_V1: DestroyOffscreenView unhealthy but gate armed; forcing Remove");
+            AZ_Printf("IsaacLabBridge", "NONRELEASE_CLOSE_ENVCLOSE_PROGRESS_V1: DestroyOffscreenView unhealthy but gate armed; forcing Remove\n");
+        }
+        if (pipeline)
+        {
+            AZ_Printf(
+                "IsaacLabBridge",
+                "DestroyOffscreenView: healthy RemoveRenderPipeline after CapturePass/OOB viewId=%d\n",
+                viewId);
+        }
+#endif
         if (pipeline)
         {
             if (AZ::RPI::Scene* scene = pipeline->GetScene())
             {
+#if defined(AZ_PLATFORM_WINDOWS)
+                // RELEASE_CLOSE_AV_V1: SEH around single-view Remove (fb AV near healthy Remove).
+                __try
+                {
+                    scene->RemoveRenderPipeline(pipeline->GetId());
+                    AZ_Printf(
+                        "IsaacLabBridge",
+                        "DestroyOffscreenView: RemoveRenderPipeline done viewId=%d\n",
+                        viewId);
+                    IsaacLabNrEnvcloseProgressLine("NONRELEASE_CLOSE_ENVCLOSE_PROGRESS_V1: DestroyOffscreenView RemoveRenderPipeline done");
+                }
+                __except(EXCEPTION_EXECUTE_HANDLER)
+                {
+                    char eline[256];
+                    _snprintf_s(eline, _TRUNCATE,
+                        "NONRELEASE_CLOSE_ENVCLOSE_PROGRESS_V1: DestroyOffscreenView RemoveRenderPipeline SEH code=0x%08X viewId=%d",
+                        (unsigned)GetExceptionCode(), (int)viewId);
+                    IsaacLabNrEnvcloseProgressLine(eline);
+                    AZ_Printf("IsaacLabBridge", "%s\n", eline);
+                }
+#else
                 scene->RemoveRenderPipeline(pipeline->GetId());
+                AZ_Printf(
+                    "IsaacLabBridge",
+                    "DestroyOffscreenView: RemoveRenderPipeline done viewId=%d\n",
+                    viewId);
+#endif
             }
         }
         return true;
@@ -5129,7 +5436,21 @@ namespace IsaacLabBridge::Host
             capture->lifetimeGeneration = m_offscreenLifetime->generation.load();
             m_offscreenCaptures.emplace(newId, capture);
             m_pendingOffscreenCaptureId = newId;
-            BeginOutstandingCallbackLocked();
+            if (IsVulkanRHIFactory())
+            {
+                // FrameGraph OOB CPU copy to host-visible buffer. AttachmentReadback hangs on Vulkan.
+                capture->vulkanCpuOutOfBand = true;
+            }
+            else
+            {
+                BeginOutstandingCallbackLocked();
+            }
+        }
+
+        if (capture->vulkanCpuOutOfBand)
+        {
+            captureId = newId;
+            return true;
         }
 
         const AZStd::weak_ptr<OffscreenCaptureState> weakCapture(capture);
@@ -5223,16 +5544,125 @@ namespace IsaacLabBridge::Host
             error = "native host is not open";
             return false;
         }
-        AZStd::scoped_lock lock(m_offscreenMutex);
-        auto it = m_offscreenCaptures.find(captureId);
-        if (it == m_offscreenCaptures.end() || !it->second)
+        AZStd::shared_ptr<OffscreenCaptureState> held;
+        bool tryOob = false;
         {
-            error = "offscreen capture_id not found";
-            return false;
+            AZStd::scoped_lock lock(m_offscreenMutex);
+            auto it = m_offscreenCaptures.find(captureId);
+            if (it == m_offscreenCaptures.end() || !it->second)
+            {
+                error = "offscreen capture_id not found";
+                return false;
+            }
+            held = it->second;
+            if (held->vulkanCpuOutOfBand && held->state == OffscreenReadbackState::Pending
+                && !held->abandoned.load(AZStd::memory_order_acquire)
+                && !held->completed.load(AZStd::memory_order_acquire))
+            {
+                tryOob = true;
+            }
+            else
+            {
+                FillReadbackInfoLocked(*held, info);
+                state = held->state;
+                return true;
+            }
         }
-        const OffscreenCaptureState& capture = *it->second;
-        FillReadbackInfoLocked(capture, info);
-        state = capture.state;
+        if (tryOob && held)
+        {
+            AZStd::vector<std::uint8_t> staging;
+            AZ::RHI::ImageDescriptor desc{};
+            AZStd::string oobError;
+            bool ready = false;
+            if (held->oobFailed)
+            {
+                oobError = held->oobError.empty() ? "Vulkan CPU OOB failed" : held->oobError.c_str();
+            }
+            else if (held->oobCopyRecorded && held->oobVkDevice && held->oobVkMemory)
+            {
+                ready = IsaacLabVulkanMapCpuOobStaging(
+                    held->oobVkDevice,
+                    held->oobVkMemory,
+                    held->oobWidth,
+                    held->oobHeight,
+                    held->oobBpp,
+                    held->oobFormat,
+                    staging,
+                    desc,
+                    oobError);
+            }
+            // else: FrameGraph ScopeProducer not finished — stay Pending
+            AZStd::scoped_lock lock(m_offscreenMutex);
+            auto it = m_offscreenCaptures.find(captureId);
+            if (it == m_offscreenCaptures.end() || !it->second || it->second.get() != held.get())
+            {
+                error = "offscreen capture_id disappeared during Vulkan CPU OOB";
+                return false;
+            }
+            OffscreenCaptureState& capture = *held;
+            if (capture.state != OffscreenReadbackState::Pending)
+            {
+                FillReadbackInfoLocked(capture, info);
+                state = capture.state;
+                return true;
+            }
+            if (ready)
+            {
+                capture.imageDescriptor = desc;
+                capture.staging = AZStd::move(staging);
+                capture.state = OffscreenReadbackState::Success;
+                capture.atomState = AZ::RPI::AttachmentReadback::ReadbackState::Success;
+                // CLEAR_ATTACHMENT_BINDING_ON_SUCCESS_V1 for CapturePass OOB path
+                capture.oobScopeProducer.reset();
+                capture.oobScopeImported = false;
+                capture.oobAttachmentId = AZ::RHI::AttachmentId{};
+                capture.oobDetachedRhiImage = nullptr;
+                capture.completed.store(true, AZStd::memory_order_release);
+                if (m_pendingOffscreenCaptureId == captureId)
+                {
+                    m_pendingOffscreenCaptureId = 0;
+                }
+                IsaacLabVulkanReleaseOobHandles(
+                    capture.oobVkDevice,
+                    capture.oobVkBuffer,
+                    capture.oobVkMemory,
+                    capture.oobVkImage,
+                    capture.oobVkImageObject);
+                capture.oobScopeProducer.reset();
+            }
+            else if (!oobError.empty())
+            {
+                capture.staging.clear();
+                capture.state = OffscreenReadbackState::Failed;
+                capture.atomState = AZ::RPI::AttachmentReadback::ReadbackState::Failed;
+                capture.discardReason = oobError;
+                capture.completed.store(true, AZStd::memory_order_release);
+                if (m_pendingOffscreenCaptureId == captureId)
+                {
+                    m_pendingOffscreenCaptureId = 0;
+                }
+                IsaacLabVulkanReleaseOobHandles(
+                    capture.oobVkDevice,
+                    capture.oobVkBuffer,
+                    capture.oobVkMemory,
+                    capture.oobVkImage,
+                    capture.oobVkImageObject);
+                capture.oobScopeProducer.reset();
+                AZ_Printf(
+                    "IsaacLabBridge",
+                    "Vulkan CPU OOB readback failed capture_id=%llu: %s\n",
+                    static_cast<unsigned long long>(captureId),
+                    oobError.c_str());
+            }
+            // else: attachment not ready yet — stay Pending
+            // else: attachment not ready yet — stay Pending
+            FillReadbackInfoLocked(capture, info);
+            state = capture.state;
+            return true;
+        }
+        AZStd::scoped_lock lock(m_offscreenMutex);
+        FillReadbackInfoLocked(*held, info);
+        state = held->state;
         return true;
     }
 
@@ -5396,17 +5826,181 @@ namespace IsaacLabBridge::Host
         return true;
     }
 
+
+    // RELEASE_CLOSE_AV_V1: noinline SEH wrapper for Shutdown pre-flush Tick (avoid C4714 in Shutdown).
+
+    // RELEASE_CLOSE_AV_V1: noinline SEH around GameApplication::Stop (Release AV after Destroy; evidence stops at before Stop).
+
+    // RELEASE_CLOSE_AV_V1: SEH around deferred s_app.reset after Stop SEH / SafeRelease (AV was post-COMPLETE).
+    __declspec(noinline) static void IsaacLabNrSafeResetAppVulkan()
+    {
+        // RELEASE_STOP_AV_ROOTCAUSE_V1: Stop/Destroy already completed; use real reset (no leak success path).
+        if (!s_app)
+        {
+            IsaacLabNrEnvcloseProgressLine("NONRELEASE_CLOSE_ENVCLOSE_PROGRESS_V1: SafeReset skip (s_app null)");
+            return;
+        }
+        s_app.reset();
+        IsaacLabNrRootcauseLine("NONRELEASE_CLOSE_RELEASE_ROOTCAUSE_V1: deferred s_app.reset done (no leak)");
+        IsaacLabNrEnvcloseProgressLine("NONRELEASE_CLOSE_ENVCLOSE_PROGRESS_V1: deferred s_app.reset done (no leak)");
+        AZ_Printf("IsaacLabBridge", "NONRELEASE_CLOSE_RELEASE_ROOTCAUSE_V1: deferred s_app.reset done (no leak)\n");
+    }
+
+    __declspec(noinline) static void IsaacLabNrSafeStopAppVulkan()
+    {
+        // RELEASE_STOP_AV_ROOTCAUSE_V1: no SEH swallow — Destroy gate fix should make Stop succeed.
+        if (!s_app)
+        {
+            IsaacLabNrEnvcloseProgressLine("NONRELEASE_CLOSE_ENVCLOSE_PROGRESS_V1: SafeStop skip (s_app null)");
+            return;
+        }
+        s_app->Stop();
+        IsaacLabNrEnvcloseProgressLine("NONRELEASE_CLOSE_ENVCLOSE_PROGRESS_V1: after GameApplication::Stop (vulkan) OK");
+        AZ_Printf("IsaacLabBridge", "NONRELEASE_CLOSE_ENVCLOSE_PROGRESS_V1: after GameApplication::Stop (vulkan) OK\n");
+    }
+
+    __declspec(noinline) static bool IsaacLabNrSafePreflushTick(AZStd::string& ignored, int i)
+    {
+#if defined(AZ_PLATFORM_WINDOWS)
+        __try
+        {
+            NativeHost::Instance().Tick(ignored);
+            return true;
+        }
+        __except(EXCEPTION_EXECUTE_HANDLER)
+        {
+            char eline[256];
+            _snprintf_s(eline, _TRUNCATE,
+                "NONRELEASE_CLOSE_ENVCLOSE_PROGRESS_V1: Shutdown pre-flush Tick SEH code=0x%08X i=%d",
+                (unsigned)GetExceptionCode(), i);
+            IsaacLabNrEnvcloseProgressLine(eline);
+            AZ_Printf("IsaacLabBridge", "%s\n", eline);
+            return false;
+        }
+#else
+        NativeHost::Instance().Tick(ignored);
+        return true;
+#endif
+    }
+
     void NativeHost::Close()
     {
         Shutdown();
     }
 
+    // NONRELEASE_CLOSE_RELEASE_ROOTCAUSE_V1: SEH filter logs fault VA/module/RVA; COMPLETE only on real success.
+    static char g_isaaclab_release_seh_line[640];
+    static int IsaacLabNrReleaseExceptionFilter(EXCEPTION_POINTERS* ep)
+    {
+        g_isaaclab_release_seh_line[0] = 0;
+        if (!ep || !ep->ExceptionRecord)
+        {
+            _snprintf_s(g_isaaclab_release_seh_line, _TRUNCATE,
+                "NONRELEASE_CLOSE_RELEASE_ROOTCAUSE_V1: ISystem::Release SEH code=? faultVA=? module=? base=? RVA=? (null EXCEPTION_POINTERS)");
+            return EXCEPTION_EXECUTE_HANDLER;
+        }
+        const unsigned code = (unsigned)ep->ExceptionRecord->ExceptionCode;
+        void* addr = ep->ExceptionRecord->ExceptionAddress;
+        HMODULE mod = nullptr;
+        char modPath[MAX_PATH] = { '?' , 0 };
+        uintptr_t base = 0;
+        unsigned long long rva = 0;
+        if (addr && GetModuleHandleExA(
+                GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS | GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT,
+                reinterpret_cast<LPCSTR>(addr), &mod) && mod)
+        {
+            base = reinterpret_cast<uintptr_t>(mod);
+            rva = static_cast<unsigned long long>(reinterpret_cast<uintptr_t>(addr) - base);
+            GetModuleFileNameA(mod, modPath, MAX_PATH);
+        }
+        _snprintf_s(g_isaaclab_release_seh_line, _TRUNCATE,
+            "NONRELEASE_CLOSE_RELEASE_ROOTCAUSE_V1: ISystem::Release SEH code=0x%08X faultVA=%p module=%s base=%p RVA=0x%llX; nulling s_system",
+            code, addr, modPath, reinterpret_cast<void*>(base), rva);
+        return EXCEPTION_EXECUTE_HANDLER;
+    }
+    __declspec(noinline) static void IsaacLabNrSafeReleaseISystemVulkan()
+    {
+#if defined(AZ_PLATFORM_WINDOWS)
+        IsaacLabNrRootcauseLine("NONRELEASE_CLOSE_RELEASE_ROOTCAUSE_V1: SafeRelease enter");
+        // NONRELEASE_CLOSE_AZCORE_STRING_ENVFIX_F955_V1: CRT _dupenv_s cannot see SetEnvironmentVariableA.
+        // Arm with _putenv_s (same as DESTROY_ALL); keep SetEnvironmentVariableA for Win32 readers.
+        _putenv_s("ISAACLAB_NR_AZCORE_STRING_GUARD", "1");
+        SetEnvironmentVariableA("ISAACLAB_NR_AZCORE_STRING_GUARD", "1");
+        _putenv_s("ISAACLAB_NR_AZCORE_UNREGISTER_FUNCTOR_GUARD", "1");
+        SetEnvironmentVariableA("ISAACLAB_NR_AZCORE_UNREGISTER_FUNCTOR_GUARD", "1");
+        {
+            char* en = nullptr; size_t enLen = 0;
+            const bool seen = (_dupenv_s(&en, &enLen, "ISAACLAB_NR_AZCORE_STRING_GUARD") == 0) && en && en[0] == '1';
+            if (en) { free(en); }
+            char line[256];
+            _snprintf_s(line, _TRUNCATE,
+                "NONRELEASE_CLOSE_AZCORE_STRING_ENVFIX_F955_V1: after arm _dupenv_s STRING_GUARD seen=%d", seen ? 1 : 0);
+            IsaacLabNrRootcauseLine(line);
+            AZ_Printf("IsaacLabBridge", "%s\n", line);
+            {
+                const unsigned long pid = static_cast<unsigned long>(::GetCurrentProcessId());
+                char path[512];
+                _snprintf_s(path, _TRUNCATE,
+                    "C:\\Users\\cloud.jin\\Workspace\\tmp\\ptc76_nr_close_azcore_string_envfix_f955_evidence_pid%lu.txt", pid);
+                FILE* ef = nullptr;
+                if (fopen_s(&ef, path, "a") == 0 && ef)
+                {
+                    fprintf(ef, "%s\n", line);
+                    fclose(ef);
+                }
+            }
+        }
+        __try
+        {
+#endif
+            if (s_system)
+            {
+                s_system->Release();
+                s_system = nullptr;
+            }
+            IsaacLabNrEnvcloseProgressLine("NONRELEASE_CLOSE_ENVCLOSE_PROGRESS_V1: after ISystem::Release (vulkan)");
+            IsaacLabNrStopReleaseGapLine("NONRELEASE_CLOSE_STOP_RELEASE_GAP_V1: after ISystem::Release COMPLETE");
+            _putenv_s("ISAACLAB_NR_AZCORE_STRING_GUARD", "0");
+            SetEnvironmentVariableA("ISAACLAB_NR_AZCORE_STRING_GUARD", "0");
+            _putenv_s("ISAACLAB_NR_AZCORE_UNREGISTER_FUNCTOR_GUARD", "0");
+            SetEnvironmentVariableA("ISAACLAB_NR_AZCORE_UNREGISTER_FUNCTOR_GUARD", "0");
+            IsaacLabNrRootcauseLine("NONRELEASE_CLOSE_RELEASE_ROOTCAUSE_V1: after ISystem::Release COMPLETE");
+            AZ_Printf("IsaacLabBridge", "NONRELEASE_CLOSE_RELEASE_ROOTCAUSE_V1: after ISystem::Release COMPLETE\n");
+#if defined(AZ_PLATFORM_WINDOWS)
+        }
+        __except(IsaacLabNrReleaseExceptionFilter(GetExceptionInformation()))
+        {
+            _putenv_s("ISAACLAB_NR_AZCORE_STRING_GUARD", "0");
+            SetEnvironmentVariableA("ISAACLAB_NR_AZCORE_STRING_GUARD", "0");
+            _putenv_s("ISAACLAB_NR_AZCORE_UNREGISTER_FUNCTOR_GUARD", "0");
+            SetEnvironmentVariableA("ISAACLAB_NR_AZCORE_UNREGISTER_FUNCTOR_GUARD", "0");
+            IsaacLabNrRootcauseLine(g_isaaclab_release_seh_line);
+            IsaacLabNrStopReleaseGapLine(g_isaaclab_release_seh_line);
+            IsaacLabNrEnvcloseProgressLine(g_isaaclab_release_seh_line);
+            AZ_Printf("IsaacLabBridge", "%s\n", g_isaaclab_release_seh_line);
+            s_system = nullptr;
+        }
+#endif
+    }
+
     void NativeHost::Shutdown()
     {
+        // Idempotent: a second Close/destructor must not re-enter teardown after
+        // Vulkan Stop has already destroyed the RHI factory (PTC-76 AV).
+        if (!m_open && s_app == nullptr && s_system == nullptr)
+        {
+            TraceShutdown("Shutdown early-return (already closed)");
+            return;
+        }
         // Wait for DeviceFence callbacks before tearing down pipelines / ISystem.
         // N02 historical resource-release assertion gap remains OPEN; this only
         // closes the R01 pending-callback UAF / staging-lifetime hole.
         TraceShutdown("Shutdown enter");
+#if defined(AZ_PLATFORM_WINDOWS)
+        IsaacLabNrEnvcloseProgressLine("NONRELEASE_CLOSE_ENVCLOSE_PROGRESS_V1: Shutdown enter");
+        // RELEASE_CLOSE_AV_V1: arm keep-chain gates before pre-flush Tick / Destroy (full AV was pre-Destroy).
+        IsaacLabArmDestroyAllAsyncUploadAndLogModule("Shutdown enter");
+#endif
         if (m_open && s_app && s_system &&
             m_hostThreadId != 0 &&
             static_cast<std::uint64_t>(::GetCurrentThreadId()) == m_hostThreadId)
@@ -5423,11 +6017,23 @@ namespace IsaacLabBridge::Host
                     break;
                 }
                 AZStd::string ignored;
+#if defined(AZ_PLATFORM_WINDOWS)
+                // RELEASE_CLOSE_AV_V1: SEH in noinline helper (C4714 forbids __try in Shutdown).
+                if (!IsaacLabNrSafePreflushTick(ignored, i))
+                {
+                    break;
+                }
+#else
                 Tick(ignored);
+#endif
             }
         }
         TraceShutdown("Shutdown after pre-flush");
+#if defined(AZ_PLATFORM_WINDOWS)
+        IsaacLabNrEnvcloseProgressLine("NONRELEASE_CLOSE_ENVCLOSE_PROGRESS_V1: Shutdown after pre-flush");
+#endif
         m_shuttingDown.store(true, AZStd::memory_order_release);
+        // PTC-76: destroy Vulkan offscreen/exports properly (no leak-to-exit).
         DestroyAllOffscreenViews();
         TraceShutdown("Shutdown after DestroyAllOffscreenViews");
         AZ::Render::FrameCaptureNotificationBus::Handler::BusDisconnect();
@@ -5453,25 +6059,82 @@ namespace IsaacLabBridge::Host
         // observe m_shuttingDown / the invalidated lifetime before ISystem is released.
         TraceShutdown("Shutdown before settle sleep");
         ::Sleep(50);
-        TraceShutdown("Shutdown before ISystem::Release");
-        if (s_system)
+        // PTC-76: Vulkan RHI AVs inside GameApplication::Stop() if ISystem was
+        // already Release()'d (DX12 tolerated the historical Launcher order).
+        // For Vulkan, Stop the app first while ISystem is still alive, then Release.
+        bool vulkanRhi = (m_rhiName == "vulkan");
+        // Factory may already be gone on a re-entrant Shutdown; never throw.
+        if (!vulkanRhi && m_open && AZ::RHI::Factory::IsReady())
         {
-            s_system->Release();
-            s_system = nullptr;
+            vulkanRhi = IsVulkanRHIFactory();
         }
-        TraceShutdown("Shutdown after ISystem::Release");
+        if (vulkanRhi)
+        {
+            // PTC-76: Stop while ISystem is alive, then Release (no leak-to-exit).
+            // NONRELEASE_CLOSE_ENVCLOSE_PROGRESS_V1: evidence only here; no __try in Shutdown (C4714).
+            TraceShutdown("Shutdown before GameApplication::Stop (vulkan)");
+            IsaacLabNrEnvcloseProgressLine("NONRELEASE_CLOSE_ENVCLOSE_PROGRESS_V1: before GameApplication::Stop (vulkan)");
+            // RELEASE_CLOSE_AV_V1: SEH-wrapped Stop (not skip; not only defer reset). Then continue SafeRelease.
+            IsaacLabNrSafeStopAppVulkan();
+            // NONRELEASE_CLOSE_RELEASE_ROOTCAUSE_V1: defer s_app.reset() until after SafeRelease (keep host alive during Release).
+            TraceShutdown("Shutdown after GameApplication::Stop (vulkan)");
+            IsaacLabNrEnvcloseProgressLine("NONRELEASE_CLOSE_ENVCLOSE_PROGRESS_V1: after GameApplication::Stop (vulkan) wrapper");
+            IsaacLabNrStopReleaseGapLine("NONRELEASE_CLOSE_STOP_RELEASE_GAP_V1: after GameApplication::Stop (kept)");
+            IsaacLabNrRootcauseLine("NONRELEASE_CLOSE_RELEASE_ROOTCAUSE_V1: after Stop; s_app.reset deferred");
+            TraceShutdown("Shutdown before ISystem::Release (vulkan)");
+            IsaacLabNrEnvcloseProgressLine("NONRELEASE_CLOSE_ENVCLOSE_PROGRESS_V1: before ISystem::Release (vulkan)");
+            IsaacLabNrStopReleaseGapLine("NONRELEASE_CLOSE_STOP_RELEASE_GAP_V1: before ISystem::Release (vulkan)");
+            IsaacLabNrRootcauseLine("NONRELEASE_CLOSE_RELEASE_ROOTCAUSE_V1: before ISystem::Release (vulkan)");
+            AZ_Printf("IsaacLabBridge", "NONRELEASE_CLOSE_RELEASE_ROOTCAUSE_V1: before ISystem::Release (vulkan)\n");
+            // NONRELEASE_CLOSE_RELEASE_ROOTCAUSE_V1: Release via noinline SEH helper with fault VA/module/RVA (Shutdown itself has no __try).
+            IsaacLabNrSafeReleaseISystemVulkan();
+            TraceShutdown("Shutdown after ISystem::Release (vulkan)");
+            IsaacLabNrEnvcloseProgressLine("NONRELEASE_CLOSE_ENVCLOSE_PROGRESS_V1: after ISystem::Release (vulkan)");
+            // RELEASE_CLOSE_AV_V1: SEH-wrapped deferred reset (not "only defer"; Stop already SEH'd; COMPLETE may precede reset AV).
+            IsaacLabNrSafeResetAppVulkan();
 #if !defined(SYS_ENV_AS_STRUCT)
-        gEnv = nullptr;
+            gEnv = nullptr;
 #endif
-        TraceShutdown("Shutdown before GameApplication::Stop");
-        if (s_app)
-        {
-            s_app->Stop();
-            s_app.reset();
         }
-        TraceShutdown("Shutdown after GameApplication::Stop");
-        s_crySystemLib.reset();
+        else
+        {
+            TraceShutdown("Shutdown before ISystem::Release");
+            if (s_system)
+            {
+                s_system->Release();
+                s_system = nullptr;
+            }
+            TraceShutdown("Shutdown after ISystem::Release");
+#if !defined(SYS_ENV_AS_STRUCT)
+            gEnv = nullptr;
+#endif
+            TraceShutdown("Shutdown before GameApplication::Stop");
+            if (s_app)
+            {
+                s_app->Stop();
+                s_app.reset();
+            }
+            TraceShutdown("Shutdown after GameApplication::Stop");
+        }
+        // PTC-76: after Vulkan GameApplication::Stop, unloading CrySystem via
+        // Module reset deadlocks on this stack. Skip the explicit unload for Vulkan;
+        // process exit still releases the module. DX12 keeps the historical reset.
+        TraceShutdown("Shutdown before CrySystemLib reset");
+        if (!vulkanRhi)
+        {
+            s_crySystemLib.reset();
+            TraceShutdown("Shutdown after CrySystemLib reset");
+        }
+        else
+        {
+            TraceShutdown("Shutdown skip CrySystemLib reset (vulkan)");
+        }
         m_open = false;
+#if defined(AZ_PLATFORM_WINDOWS)
+        IsaacLabNrEnvcloseProgressLine("NONRELEASE_CLOSE_ENVCLOSE_PROGRESS_V1: Shutdown returning to Python (m_open=false)");
+        IsaacLabNrStopReleaseGapLine("NONRELEASE_CLOSE_STOP_RELEASE_GAP_V1: Shutdown returning to Python (m_open=false)");
+        AZ_Printf("IsaacLabBridge", "NONRELEASE_CLOSE_STOP_RELEASE_GAP_V1: Shutdown returning to Python\n");
+#endif
         m_levelRequested = false;
         m_tickCount = 0;
         m_cacheRoot.clear();

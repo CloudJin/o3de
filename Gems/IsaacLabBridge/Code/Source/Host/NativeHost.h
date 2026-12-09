@@ -48,6 +48,10 @@ namespace IsaacLabBridge::Host
             // SetHeadless(true): Bootstrap's IsHeadless() branch skips the
             // BRDF pipeline and windowless MSAA init required for RTT.
             bool createWindow = true;
+            // Empty keeps current product behavior (windowed: no --rhi flag;
+            // windowless: --rhi=dx12). "vulkan" selects the Vulkan RHI for
+            // the optional vulkan_gpu_copy transport. Product default stays dx12.
+            AZStd::string rhiName;
         };
 
         struct CaptureDiagnostics
@@ -292,6 +296,9 @@ namespace IsaacLabBridge::Host
             std::uint64_t resourceHandle = 0;
             std::uint64_t fenceHandle = 0;
             std::uint64_t fenceValue = 0;
+            AZStd::string apiName;
+            AZStd::string memoryHandleType;
+            AZStd::string semaphoreHandleType;
         };
 
         bool SubmitOffscreenSharedExport(
@@ -457,9 +464,20 @@ namespace IsaacLabBridge::Host
         void EndOutstandingCallbackLocked();
 
         struct OffscreenSharedExportState;
+        friend void IsaacLabVulkanReleaseExport(OffscreenSharedExportState& state);
         void ReleaseAllSharedExports();
+        bool SubmitOffscreenSharedExportVulkan(
+            std::int32_t viewId,
+            std::uint32_t aovs,
+            const FramePin& pin,
+            std::uint64_t& captureId,
+            AZStd::string& error,
+            const OffscreenSubmitOverrides* overrides);
+        bool PollOffscreenSharedExportVulkan(OffscreenSharedExportState& state);
+        void FlushPendingSharedExportScopesVulkan(AZ::RHI::FrameGraphBuilder* frameGraphBuilder);
 
         bool m_open = false;
+        AZStd::string m_rhiName;
         bool m_createWindowRequested = true;
         bool m_levelRequested = false;
         bool m_busConnected = false;

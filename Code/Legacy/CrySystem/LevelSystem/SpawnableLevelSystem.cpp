@@ -7,6 +7,7 @@
  */
 
 #include "CrySystem_precompiled.h"
+#include <cstdio>
 #include "SpawnableLevelSystem.h"
 #include "IMovieSystem.h"
 
@@ -592,11 +593,34 @@ namespace LegacyLevelSystem
 
         OnUnloadComplete(m_lastLevelName.c_str());
 
-        // Delete level entities and remove them from the game entity context
-        AzFramework::RootSpawnableInterface::Get()->ReleaseRootSpawnable();
-        
-        // Process the queued deactivate calls for the unloaded entities
-        AzFramework::RootSpawnableInterface::Get()->ProcessSpawnableQueueUntilEmpty();
+        // NONRELEASE_CLOSE_UNLOADLEVEL_GUARD_V1:
+        // ROOTCAUSE pinned AV at UnloadLevel+268 = RootSpawnableInterface::Get() returned null,
+        // then unconditional vtable call (ReleaseRootSpawnable). After GameApplication::Stop the
+        // interface is often already gone — null-check and early-finish level state.
+        {
+            auto* rootSpawnable = AzFramework::RootSpawnableInterface::Get();
+            if (!rootSpawnable)
+            {
+                AZ_Printf(
+                    "LevelSystem",
+                    "NONRELEASE_CLOSE_UNLOADLEVEL_GUARD_V1: RootSpawnableInterface::Get() null after UnloadLevel Start; skip ReleaseRootSpawnable/ProcessQueue; clear level state\n");
+                {
+                    FILE* ef = nullptr;
+                    if (fopen_s(&ef, R"(C:\Users\cloud.jin\Workspace\tmp\ptc76_nr_close_unloadlevel_guard_evidence.txt)", "a") == 0 && ef)
+                    {
+                        fprintf(ef, "NONRELEASE_CLOSE_UNLOADLEVEL_GUARD_V1: RootSpawnable null; early exit (skip ReleaseRootSpawnable)\n");
+                        fclose(ef);
+                    }
+                }
+                m_lastLevelName.clear();
+                m_bLevelLoaded = false;
+                return;
+            }
+            // Delete level entities and remove them from the game entity context
+            rootSpawnable->ReleaseRootSpawnable();
+            // Process the queued deactivate calls for the unloaded entities
+            rootSpawnable->ProcessSpawnableQueueUntilEmpty();
+        }
 
         m_lastLevelName.clear();
 

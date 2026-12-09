@@ -8,6 +8,8 @@ set(FILES
     Source/Host/NativeHost.h
     Source/Host/NativeHost.cpp
     Source/Host/NativeHostDx12SharedExport.cpp
+    Source/Host/NativeHostSharedExportState.h
+    Source/Host/NativeHostVulkanSharedExport.cpp
     Source/Host/NativeHostPython.cpp
     Source/Host/IsaacLabOffscreenRTPass.h
     Source/Host/IsaacLabOffscreenRTPass.cpp

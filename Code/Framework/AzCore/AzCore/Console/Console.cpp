@@ -19,6 +19,12 @@
 #include <AzCore/IO/Path/Path.h>
 #include <AzCore/IO/SystemFile.h>
 #include <cctype>
+#if defined(AZ_PLATFORM_WINDOWS)
+#include <cstdio>
+#include <cstdlib>
+#include <excpt.h>
+#include <process.h>
+#endif
 
 namespace AZ
 {
@@ -355,6 +361,84 @@ namespace AZ
 
     void Console::UnregisterFunctor(ConsoleFunctorBase* functor)
     {
+        // NONRELEASE_CLOSE_AZCORE_UNREGISTER_FUNCTOR_GUARD_V1:
+        // CVarFixedString(const char*) uses Traits::length ungarded; dangling functor/name AVs at Console.cpp:364.
+        // Env-gated; arm only around ISystem::Release (NativeHost).
+#if defined(AZ_PLATFORM_WINDOWS)
+        {
+            char* en = nullptr;
+            size_t enLen = 0;
+            const bool armed =
+                (_dupenv_s(&en, &enLen, "ISAACLAB_NR_AZCORE_UNREGISTER_FUNCTOR_GUARD") == 0)
+                && en != nullptr && en[0] != '\0' && en[0] != '0';
+            if (en)
+            {
+                free(en);
+            }
+            if (armed)
+            {
+                bool bad = (functor == nullptr);
+                if (!bad)
+                {
+                    __try
+                    {
+                        volatile IConsole* cons = functor->m_console;
+                        (void)cons;
+                        const char* name = functor->GetName();
+                        if (name != nullptr)
+                        {
+                            size_t n = 0;
+                            while (name[n] != '\0')
+                            {
+                                ++n;
+                                if (n > 8192u)
+                                {
+                                    break;
+                                }
+                            }
+                        }
+                    }
+                    __except (EXCEPTION_EXECUTE_HANDLER)
+                    {
+                        bad = true;
+                    }
+                }
+                if (bad)
+                {
+                    static int s_hit_logs = 0;
+                    const int nlog = ++s_hit_logs;
+                    const unsigned long pid = static_cast<unsigned long>(_getpid());
+                    if (nlog <= 8)
+                    {
+                        char path[512];
+                        _snprintf_s(
+                            path,
+                            _TRUNCATE,
+                            "C:\\Users\\cloud.jin\\Workspace\\tmp\\ptc76_nr_close_azcore_unregister_functor_evidence_pid%lu.txt",
+                            pid);
+                        FILE* ef = nullptr;
+                        if (fopen_s(&ef, path, "a") == 0 && ef)
+                        {
+                            fprintf(
+                                ef,
+                                "NONRELEASE_CLOSE_AZCORE_UNREGISTER_FUNCTOR_GUARD_V1: HIT bad functor/name pid=%lu functor=%p hit#=%d\n",
+                                pid,
+                                static_cast<const void*>(functor),
+                                nlog);
+                            fclose(ef);
+                        }
+                        fprintf(
+                            stderr,
+                            "AzCore: NONRELEASE_CLOSE_AZCORE_UNREGISTER_FUNCTOR_GUARD_V1: HIT bad functor/name pid=%lu functor=%p hit#=%d\n",
+                            pid,
+                            static_cast<const void*>(functor),
+                            nlog);
+                    }
+                    return;
+                }
+            }
+        }
+#endif
         if (functor->m_console != this)
         {
             AZ_Assert(false, "Unregistering a functor bound to a different console");

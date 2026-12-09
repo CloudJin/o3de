@@ -7,6 +7,7 @@
  */
 
 #include <Host/NativeHost.h>
+#include <Host/NativeHostSharedExportState.h>
 
 #include <Atom/RHI.Reflect/Format.h>
 #include <Atom/RPI.Public/Image/AttachmentImage.h>
@@ -41,28 +42,19 @@ namespace IsaacLabBridge
     namespace Host
     {
 #if defined(AZ_PLATFORM_WINDOWS)
-        struct NativeHost::OffscreenSharedExportState
+        void NativeHost::OffscreenSharedExportState::ReleaseHandles()
         {
-            NativeHost::SharedExportInfo info{};
-            Microsoft::WRL::ComPtr<ID3D12Resource> resource;
-            Microsoft::WRL::ComPtr<ID3D12Fence> fence;
-            HANDLE resourceHandle = nullptr;
-            HANDLE fenceHandle = nullptr;
-            bool released = false;
-            // Transient AOV path: schedule a frame-graph copy scope; actual CopyTextureRegion
-            // runs in Scope Execute while the Transient attachment is still valid. Poll only
-            // WaitForIdle + Signal (must not re-copy after the frame graph ends).
-            bool deferredTransient = false;
-            bool scopeImported = false;
-            bool blitRecorded = false;
-            AZ::RHI::AttachmentId attachmentId;
-            D3D12_PLACED_SUBRESOURCE_FOOTPRINT footprint{};
-            AZStd::shared_ptr<AZ::RHI::ScopeProducerFunctionNoData> scopeProducer;
-            // Filled in Scope Compile (ExecuteContext has no GetImage).
-            Microsoft::WRL::ComPtr<ID3D12Resource> compiledSource;
-            int compiledDeviceIndex = 0;
-
-            void ReleaseHandles()
+#if defined(AZ_PLATFORM_WINDOWS)
+            // PTC-76: For Vulkan, do not CloseHandle here. Without Poll WaitForIdle,
+            // closing NT export handles immediately after Success races the GPU and
+            // matched stop after 3 copies / before step 2. IsaacLabVulkanReleaseExport
+            // retains HANDLEs and closes them in DestroyRetainedVulkanExport.
+            // DX12 path still closes NT handles immediately (unchanged).
+            if (vulkanBackend)
+            {
+                IsaacLabVulkanReleaseExport(*this);
+            }
+            else
             {
                 if (resourceHandle)
                 {
@@ -74,29 +66,21 @@ namespace IsaacLabBridge
                     ::CloseHandle(fenceHandle);
                     fenceHandle = nullptr;
                 }
-                resource.Reset();
-                fence.Reset();
-                released = true;
             }
-
-            ~OffscreenSharedExportState()
-            {
-                ReleaseHandles();
-            }
-        };
-#else
-        struct NativeHost::OffscreenSharedExportState
-        {
-            NativeHost::SharedExportInfo info{};
-            bool released = false;
-            void ReleaseHandles() { released = true; }
-        };
+            resource.Reset();
+            fence.Reset();
+#endif
+            released = true;
+        }
 #endif
 
         void NativeHost::ReleaseAllSharedExports()
         {
             AZStd::scoped_lock lock(m_offscreenMutex);
             m_sharedExports.clear();
+#if defined(AZ_PLATFORM_WINDOWS)
+            IsaacLabVulkanFlushRetainedExports();
+#endif
         }
 
         bool NativeHost::PollOffscreenSharedExport(
@@ -118,7 +102,12 @@ namespace IsaacLabBridge
                 exportState = it->second;
             }
 
+            if (exportState->vulkanBackend)
+            {
+                PollOffscreenSharedExportVulkan(*exportState);
+            }
 #if defined(AZ_PLATFORM_WINDOWS)
+            else
             // Transient blit already happened in Scope Execute (while IdBuffer/etc. was valid).
             // Poll must not CopyTextureRegion again after the frame graph ends — that was the
             // lifetime bug (aliased Transient memory looked like R16G16_FLOAT residue).
@@ -163,15 +152,30 @@ namespace IsaacLabBridge
 
         bool NativeHost::ReleaseOffscreenSharedExport(std::uint64_t captureId, AZStd::string& error)
         {
-            AZStd::scoped_lock lock(m_offscreenMutex);
-            auto it = m_sharedExports.find(captureId);
-            if (it == m_sharedExports.end() || !it->second)
+            AZStd::shared_ptr<OffscreenSharedExportState> held;
+            bool vulkan = false;
             {
-                error = "shared export capture_id not found";
-                return false;
+                AZStd::scoped_lock lock(m_offscreenMutex);
+                auto it = m_sharedExports.find(captureId);
+                if (it == m_sharedExports.end() || !it->second)
+                {
+                    error = "shared export capture_id not found";
+                    return false;
+                }
+                held = it->second;
+                vulkan = held->vulkanBackend;
+                m_sharedExports.erase(it);
             }
-            it->second->ReleaseHandles();
-            m_sharedExports.erase(it);
+            // Drop FrameGraph ScopeProducer only after GPU idle (Failed teardown AV fix).
+            if (vulkan)
+            {
+                IsaacLabVulkanWaitDeviceIdle();
+            }
+            if (held)
+            {
+                held->scopeProducer.reset();
+                held->ReleaseHandles();
+            }
             return true;
         }
 
@@ -251,6 +255,10 @@ namespace IsaacLabBridge
             const OffscreenSubmitOverrides* overrides)
         {
             captureId = 0;
+            if (IsVulkanRHIFactory())
+            {
+                return SubmitOffscreenSharedExportVulkan(viewId, aovs, pin, captureId, error, overrides);
+            }
             if (!m_open)
             {
                 error = "native host is not open";
@@ -663,6 +671,9 @@ namespace IsaacLabBridge
             info.resourceHandle = static_cast<std::uint64_t>(reinterpret_cast<uintptr_t>(exportState->resourceHandle));
             info.fenceHandle = static_cast<std::uint64_t>(reinterpret_cast<uintptr_t>(exportState->fenceHandle));
             info.fenceValue = fenceValue;
+            info.apiName = "dx12";
+            info.memoryHandleType = "d3d12_resource";
+            info.semaphoreHandleType = "d3d12_fence";
 
             exportState->deferredTransient = deferredTransient;
             exportState->footprint = footprint;
@@ -694,6 +705,13 @@ namespace IsaacLabBridge
                         pending.push_back(st);
                     }
                 }
+            }
+            // PTC-76: Vulkan CapturePass OOB fail-closed lives inside Vulkan Flush.
+            // Must enter even when no shared-export ScopeProducer is pending (CPU fallback inject).
+            if (IsVulkanRHIFactory())
+            {
+                FlushPendingSharedExportScopesVulkan(frameGraphBuilder);
+                return;
             }
             if (pending.empty() || !frameGraphBuilder)
             {

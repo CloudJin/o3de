@@ -14,6 +14,11 @@
 #include <AzCore/Casting/lossy_cast.h>
 
 #include <AzCore/Component/ComponentApplication.h>
+#if defined(AZ_PLATFORM_WINDOWS)
+#include <cstdio>
+#include <cstdlib>
+#endif
+
 #include <AzCore/Component/ComponentApplicationLifecycle.h>
 #include <AzCore/Component/TickBus.h>
 #include <AzCore/Date/DateFormat.h>
@@ -987,14 +992,50 @@ namespace AZ
     //=========================================================================
     void ComponentApplication::Destroy()
     {
-        // Finish all queued work
-        AZ::SystemTickBus::Broadcast(&AZ::SystemTickBus::Events::OnSystemTick);
+        // RELEASE_STOP_AV_ROOTCAUSE_V1: when PTC-76 close DESTROY_ALL gate is armed, skip ExecuteQueuedEvents.
+        // Release AV localizes to ComponentApplication::Destroy; draining stale Vulkan TickBus callbacks
+        // during Stop/Destroy UAF/AV. Not WaitForIdle / not PREFLUSH knife — only skip executing queued fns.
+        bool isaaclabCloseGate = false;
+#if defined(AZ_PLATFORM_WINDOWS)
+        {
+            char* en = nullptr; size_t enLen = 0;
+            if (_dupenv_s(&en, &enLen, "ISAACLAB_NR_CLOSE_DESTROY_ALL_ASYNCUPLOAD") == 0 && en && en[0] == '1')
+            {
+                isaaclabCloseGate = true;
+            }
+            if (en) { free(en); }
+            FILE* ef = nullptr;
+            if (fopen_s(&ef, "C:\\Users\\cloud.jin\\Workspace\\tmp\\ptc76_nr_close_stop_av_rootcause_destroy_phase.txt", "a") == 0 && ef)
+            {
+                fprintf(ef, "RELEASE_STOP_AV_ROOTCAUSE_V1: ComponentApplication::Destroy enter gate=%d\n", isaaclabCloseGate ? 1 : 0);
+                fclose(ef);
+            }
+        }
+#endif
+        if (!isaaclabCloseGate)
+        {
+            // Finish all queued work
+            AZ::SystemTickBus::Broadcast(&AZ::SystemTickBus::Events::OnSystemTick);
 
-        TickBus::ExecuteQueuedEvents();
-        TickBus::AllowFunctionQueuing(false);
+            TickBus::ExecuteQueuedEvents();
+            TickBus::AllowFunctionQueuing(false);
 
-        SystemTickBus::ExecuteQueuedEvents();
-        SystemTickBus::AllowFunctionQueuing(false);
+            SystemTickBus::ExecuteQueuedEvents();
+            SystemTickBus::AllowFunctionQueuing(false);
+        }
+        else
+        {
+            TickBus::AllowFunctionQueuing(false);
+            SystemTickBus::AllowFunctionQueuing(false);
+#if defined(AZ_PLATFORM_WINDOWS)
+            FILE* ef = nullptr;
+            if (fopen_s(&ef, "C:\\Users\\cloud.jin\\Workspace\\tmp\\ptc76_nr_close_stop_av_rootcause_destroy_phase.txt", "a") == 0 && ef)
+            {
+                fprintf(ef, "RELEASE_STOP_AV_ROOTCAUSE_V1: skipped ExecuteQueuedEvents (DESTROY_ALL gate)\n");
+                fclose(ef);
+            }
+#endif
+        }
 
         AZ::UserSettingsComponentRequestBus::Broadcast(&AZ::UserSettingsComponentRequests::Finalize);
 

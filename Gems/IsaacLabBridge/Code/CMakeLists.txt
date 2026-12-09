@@ -292,25 +292,36 @@ if(WIN32)
                 Legacy::CryCommon
     )
 
-    # Force a dedicated output folder so the .pyd is never written next to
-    # the engine python3.dll (CPython 3.10) in bin/profile.
-    set(_host_out "${CMAKE_BINARY_DIR}/bin/host_profile")
+    # Dedicated output folders: RELEASE stays in bin/host_profile (frozen release
+    # runtime DLLs). PROFILE/DEBUG use bin/host_profile_forensic so their generated
+    # runtime-dependency copy scripts cannot overwrite live product DLLs
+    # (ptc76 forensic 2026-12-07 contamination of host_profile).
+    set(_host_out_release "${CMAKE_BINARY_DIR}/bin/host_profile")
+    set(_host_out_forensic "${CMAKE_BINARY_DIR}/bin/host_profile_forensic")
     set(_host_target "${gem_name}.NativeHost")
     set_target_properties(${_host_target} PROPERTIES
-        RUNTIME_OUTPUT_DIRECTORY "${_host_out}"
-        LIBRARY_OUTPUT_DIRECTORY "${_host_out}"
-        ARCHIVE_OUTPUT_DIRECTORY "${_host_out}"
-        PDB_OUTPUT_DIRECTORY "${_host_out}"
+        RUNTIME_OUTPUT_DIRECTORY "${_host_out_release}"
+        LIBRARY_OUTPUT_DIRECTORY "${_host_out_release}"
+        ARCHIVE_OUTPUT_DIRECTORY "${_host_out_release}"
+        PDB_OUTPUT_DIRECTORY "${_host_out_release}"
         PREFIX ""
         SUFFIX ".pyd"
         OUTPUT_NAME "isaaclab_o3de_native"
     )
-    foreach(_cfg DEBUG RELEASE RELWITHDEBINFO MINSIZEREL PROFILE debug release RelWithDebInfo MinSizeRel profile)
+    foreach(_cfg RELEASE RELWITHDEBINFO MINSIZEREL release RelWithDebInfo MinSizeRel)
         set_target_properties(${_host_target} PROPERTIES
-            RUNTIME_OUTPUT_DIRECTORY_${_cfg} "${_host_out}"
-            LIBRARY_OUTPUT_DIRECTORY_${_cfg} "${_host_out}"
-            ARCHIVE_OUTPUT_DIRECTORY_${_cfg} "${_host_out}"
-            PDB_OUTPUT_DIRECTORY_${_cfg} "${_host_out}"
+            RUNTIME_OUTPUT_DIRECTORY_${_cfg} "${_host_out_release}"
+            LIBRARY_OUTPUT_DIRECTORY_${_cfg} "${_host_out_release}"
+            ARCHIVE_OUTPUT_DIRECTORY_${_cfg} "${_host_out_release}"
+            PDB_OUTPUT_DIRECTORY_${_cfg} "${_host_out_release}"
+        )
+    endforeach()
+    foreach(_cfg DEBUG PROFILE debug profile)
+        set_target_properties(${_host_target} PROPERTIES
+            RUNTIME_OUTPUT_DIRECTORY_${_cfg} "${_host_out_forensic}"
+            LIBRARY_OUTPUT_DIRECTORY_${_cfg} "${_host_out_forensic}"
+            ARCHIVE_OUTPUT_DIRECTORY_${_cfg} "${_host_out_forensic}"
+            PDB_OUTPUT_DIRECTORY_${_cfg} "${_host_out_forensic}"
         )
     endforeach()
 
@@ -334,6 +345,11 @@ if(WIN32)
         "${CMAKE_CURRENT_SOURCE_DIR}/../../Atom/RHI/DX12/Code/Source/Platform/Windows"
         "${CMAKE_CURRENT_SOURCE_DIR}/../../Atom/RHI/DX12/Code/Include"
     )
+    # Vulkan private headers must not be on the whole-target include path:
+    # NativeHostDx12SharedExport.cpp includes <RHI/Device.h> and that must stay
+    # the DX12 header. NativeHostVulkanSharedExport.cpp is compiled outside the
+    # unity TU with file-level Vulkan include directories in the vcxproj.
+    set_property(SOURCE Source/Host/NativeHostVulkanSharedExport.cpp PROPERTY SKIP_UNITY_BUILD_INCLUSION ON)
     # The extension must import python312.dll (Lab 3.12), never the engine python310.dll.
     target_compile_definitions(${_host_target} PRIVATE ISAACLAB_O3DE_NATIVE_HOST=1)
 endif()

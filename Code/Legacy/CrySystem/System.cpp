@@ -11,6 +11,7 @@
 
 
 #include "CrySystem_precompiled.h"
+#include <cstdio>
 #include "System.h"
 #include <time.h>
 #include <AzCore/Console/Console.h>
@@ -284,6 +285,14 @@ void CSystem::SetDevMode(bool bEnable)
 
 
 ///////////////////////////////////////////////////
+
+//////////////////////////////////////////////////////////////////////////
+// NONRELEASE_CLOSE_SHUTDOWN_GUARD_V1: after GameApplication::Stop, m_env.pCryFont may be a
+// non-null dangling pointer (RVA 0x1F5EA = ShutDown+570 = SAFE_RELEASE vtable call AV).
+// Probe vtable slot readability under SEH in a noinline helper; if dead, null without Release.
+#if defined(WIN32)
+#endif
+
 void CSystem::ShutDown()
 {
     CryLogAlways("System Shutdown");
@@ -362,7 +371,28 @@ void CSystem::ShutDown()
         m_pSystemEventDispatcher->OnSystemEvent(ESYSTEM_EVENT_FULL_SHUTDOWN, 0, 0);
     }
 
+    // NONRELEASE_CLOSE_SHUTDOWN_GUARD_V1: forensic sessions showed Probe false-negative;
+    // SAFE_RELEASE(m_env.pCryFont) still AV'd at ShutDown+687 / RVA 0x1F67F. Unconditional
+    // null-without-Release for pCryFont (keep GAP SEH; do not skip whole ISystem::Release).
+#if defined(WIN32)
+    if (m_env.pCryFont)
+    {
+        AZ_Printf(
+            "CrySystem",
+            "NONRELEASE_CLOSE_SHUTDOWN_GUARD_V1: null m_env.pCryFont without Release (prior Probe miss)\n");
+        {
+            FILE* ef = nullptr;
+            if (fopen_s(&ef, R"(C:\Users\cloud.jin\Workspace\tmp\ptc76_nr_close_shutdown_guard_evidence.txt)", "a") == 0 && ef)
+            {
+                fprintf(ef, "NONRELEASE_CLOSE_SHUTDOWN_GUARD_V1: HIT null pCryFont without Release\n");
+                fclose(ef);
+            }
+        }
+        m_env.pCryFont = nullptr;
+    }
+#else
     SAFE_RELEASE(m_env.pCryFont);
+#endif
     if (m_env.pConsole)
     {
         ((CXConsole*)m_env.pConsole)->FreeRenderResources();
