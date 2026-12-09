@@ -159,7 +159,7 @@
                 },
                 {
                     "Name": "OpaquePass",
-                    "TemplateName": "OpaqueParentTemplate",
+                    "TemplateName": "IsaacLabOpaqueParentTemplate",
                     "Connections": [
                         {
                             "LocalSlot": "DirectionalShadowmap",

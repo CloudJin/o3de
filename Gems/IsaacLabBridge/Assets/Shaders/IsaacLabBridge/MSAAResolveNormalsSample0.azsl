@@ -1,0 +1,25 @@
+/*
+ * IsaacLabBridge: MSAA sample-0 resolve for octahedral-encoded normals (R10G10B10A2_UNORM).
+ * Do NOT average MSAA samples - averaging packed octahedral codes is semantically wrong.
+ * A.17 / PTC mounted-camera phase 2: export attachment must be sample_count=1.
+ */
+#include <Atom/Features/SrgSemantics.azsli>
+#include <Atom/Features/PostProcessing/FullscreenVertex.azsli>
+
+ShaderResourceGroup PassSrg : SRG_PerPass
+{
+    Texture2DMS<float4> inputTexture;
+}
+
+struct PSOutput
+{
+    float4 m_color : SV_Target0;
+};
+
+PSOutput MainPS(VSOutput IN)
+{
+    PSOutput OUT;
+    int2 coord = int2(IN.m_position.xy);
+    OUT.m_color = PassSrg::inputTexture.Load(coord, 0);
+    return OUT;
+}
