@@ -523,6 +523,15 @@ namespace IsaacLabBridge::Host
 
         m_profileBinPath = params.profileBinPath;
         m_createWindowRequested = params.createWindow;
+        if (!(params.multisampleSamples == 1u || params.multisampleSamples == 2u ||
+              params.multisampleSamples == 4u || params.multisampleSamples == 8u))
+        {
+            error = AZStd::string::format(
+                "CreateParams.multisampleSamples must be 1, 2, 4, or 8; got %u",
+                params.multisampleSamples);
+            return false;
+        }
+        m_multisampleSamples = params.multisampleSamples;
         s_createWindowRequested = params.createWindow;
         m_captureDirectory = params.logPath;
         m_captureState = "idle";
@@ -596,6 +605,19 @@ namespace IsaacLabBridge::Host
         }
 
         AZ::TickBus::ExecuteQueuedEvents();
+
+        // Apply application-level MSAA before any offscreen view is created so the
+        // window pipeline (bootstrap default samples=2 from MainRenderPipeline.azasset)
+        // and NoMSAA/MSAA supervariant match CreateParams.multisampleSamples (default 1).
+        {
+            AZStd::string msaaError;
+            if (!SetApplicationMultisampleSamples(m_multisampleSamples, msaaError))
+            {
+                error = msaaError;
+                Shutdown();
+                return false;
+            }
+        }
 
         if (auto nativeUI = AZ::Interface<AZ::NativeUI::NativeUIRequests>::Get(); nativeUI != nullptr)
         {
@@ -4148,6 +4170,33 @@ namespace IsaacLabBridge::Host
         }
     }
 
+
+    bool NativeHost::SetApplicationMultisampleSamples(std::uint32_t samples, AZStd::string& error)
+    {
+        error.clear();
+        if (!(samples == 1u || samples == 2u || samples == 4u || samples == 8u))
+        {
+            error = AZStd::string::format(
+                "multisample_samples must be 1, 2, 4, or 8; got %u", samples);
+            return false;
+        }
+        auto* rpi = AZ::RPI::RPISystemInterface::Get();
+        if (rpi == nullptr)
+        {
+            error = "RPISystemInterface is unavailable; cannot set application multisample state";
+            return false;
+        }
+        m_multisampleSamples = samples;
+        const AZ::RHI::MultisampleState state(static_cast<uint16_t>(samples), 0);
+        rpi->SetApplicationMultisampleState(state);
+        AZ_Printf(
+            "NativeHost",
+            "SetApplicationMultisampleState samples=%u (supervariant=%s; rewrites all scene pipelines)\n",
+            samples,
+            samples == 1u ? "NoMSAA" : "MSAA");
+        return true;
+    }
+
     bool NativeHost::CreateOffscreenView(std::int32_t viewId, const OffscreenDesc& desc, AZStd::string& error)
     {
         if (!m_open)
@@ -4196,16 +4245,31 @@ namespace IsaacLabBridge::Host
             return false;
         }
 
+        // Keep AAMethod=MSAA (do NOT use SMAA_1X — DEVICELOST_CLOSE). Sample count comes from
+        // application-level SetApplicationMultisampleState (default 1; allow 1/2/4/8) so the
+        // NoMSAA/MSAA supervariant and every scene pipeline (window + offscreen) stay consistent.
         pipelineDesc.m_defaultAAMethod = "MSAA";
-        // NONRELEASE_OFFSCREEN_MSAA_SAMPLES_MATCH_V1: keep AAMethod=MSAA; do NOT retry SMAA_1X
-        // (only renaming AA enum failed). Align pipeline MultisampleState samples to 2 so
-        // attachments match MSAA shader expectation (>1). SMAA_1X + DEVICELOST_CLOSE invalid.
-        // Export still fail-closes on MSAA shared-export images (A.17); capture resolved 1x.
-        pipelineDesc.m_renderSettings.m_multisampleState = AZ::RHI::MultisampleState(2, 0);
+        {
+            AZStd::string msaaError;
+            if (!SetApplicationMultisampleSamples(m_multisampleSamples, msaaError))
+            {
+                error = msaaError;
+                return false;
+            }
+            if (auto* rpi = AZ::RPI::RPISystemInterface::Get())
+            {
+                pipelineDesc.m_renderSettings.m_multisampleState = rpi->GetApplicationMultisampleState();
+            }
+            else
+            {
+                pipelineDesc.m_renderSettings.m_multisampleState =
+                    AZ::RHI::MultisampleState(static_cast<uint16_t>(m_multisampleSamples), 0);
+            }
+        }
         AZ_Printf(
             "NativeHost",
-            "NONRELEASE_OFFSCREEN_MSAA_SAMPLES_MATCH_V1: offscreen MultisampleState samples=2 (AAMethod=MSAA; not SMAA_1X)\n");
-        // A.17 note: do not copy GetApplicationMultisampleState(); samples chosen explicitly above.
+            "OFFSCREEN_MSAA_SAMPLES_CFG: offscreen MultisampleState samples=%u (AAMethod=MSAA; app-level)\n",
+            m_multisampleSamples);
         pipelineDesc.m_renderSettings.m_size.m_width = static_cast<uint32_t>(desc.width);
         pipelineDesc.m_renderSettings.m_size.m_height = static_cast<uint32_t>(desc.height);
         pipelineDesc.m_renderSettings.m_format = AZ::RHI::Format::R8G8B8A8_UNORM;

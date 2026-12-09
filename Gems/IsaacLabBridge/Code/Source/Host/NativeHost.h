@@ -52,6 +52,10 @@ namespace IsaacLabBridge::Host
             // windowless: --rhi=dx12). "vulkan" selects the Vulkan RHI for
             // the optional vulkan_gpu_copy transport. Product default stays dx12.
             AZStd::string rhiName;
+            // Application-level MSAA sample count for window + offscreen pipelines.
+            // Allowed: 1, 2, 4, 8. Default 1 (Cloud 2026-12-09). Atom applies this via
+            // RPISystem::SetApplicationMultisampleState (supervariant + all scene pipelines).
+            std::uint32_t multisampleSamples = 1;
         };
 
         struct CaptureDiagnostics
@@ -180,6 +184,9 @@ namespace IsaacLabBridge::Host
         //! Starts GameApplication, loads CrySystem from the existing profile bin by absolute path,
         //! and queues LoadLevel isaaclabempty via the project's cached autoexec.cfg.
         bool Create(const CreateParams& params, AZStd::string& error);
+        //! Atom application-level MSAA (1/2/4/8). Updates supervariant + every scene pipeline.
+        bool SetApplicationMultisampleSamples(std::uint32_t samples, AZStd::string& error);
+        std::uint32_t GetApplicationMultisampleSamples() const { return m_multisampleSamples; }
 
         //! One launcher-equivalent frame: pump Windows messages, apply any pending transforms,
         //! TickSystem, ISystem pre/tick/post.
@@ -479,6 +486,7 @@ namespace IsaacLabBridge::Host
         bool m_open = false;
         AZStd::string m_rhiName;
         bool m_createWindowRequested = true;
+        std::uint32_t m_multisampleSamples = 1;
         bool m_levelRequested = false;
         bool m_busConnected = false;
         bool m_sceneLoaded = false;

@@ -36,7 +36,7 @@ namespace
     {
         static const char* kwlist[] = {
             "engine_path", "project_path", "profile_bin_path", "project_build_path", "log_path",
-            "create_window", "headless_probe", "rhi", nullptr
+            "create_window", "headless_probe", "rhi", "multisample_samples", nullptr
         };
         const char* enginePath = nullptr;
         const char* projectPath = nullptr;
@@ -46,10 +46,11 @@ namespace
         int createWindow = 1;
         int headlessProbe = 0;
         const char* rhiName = nullptr;
+        int multisampleSamples = 1;
         if (!PyArg_ParseTupleAndKeywords(
                 args,
                 kwargs,
-                "sss|ss$ppz:create",
+                "sss|ss$ppzi:create",
                 const_cast<char**>(kwlist),
                 &enginePath,
                 &projectPath,
@@ -58,7 +59,8 @@ namespace
                 &logPath,
                 &createWindow,
                 &headlessProbe,
-                &rhiName))
+                &rhiName,
+                &multisampleSamples))
         {
             return false;
         }
@@ -80,6 +82,14 @@ namespace
         {
             params.rhiName = rhiName;
         }
+        if (!(multisampleSamples == 1 || multisampleSamples == 2 ||
+              multisampleSamples == 4 || multisampleSamples == 8))
+        {
+            PyErr_Format(PyExc_ValueError,
+                "multisample_samples must be 1, 2, 4, or 8; got %d", multisampleSamples);
+            return false;
+        }
+        params.multisampleSamples = static_cast<std::uint32_t>(multisampleSamples);
         return true;
     }
 
@@ -521,6 +531,29 @@ extern "C"
             return RaiseRuntime(error);
         }
         Py_RETURN_NONE;
+    }
+
+
+    static PyObject* NativeSetApplicationMultisampleSamples(PyObject*, PyObject* args)
+    {
+        unsigned long samples = 1;
+        if (!PyArg_ParseTuple(args, "k:set_application_multisample_samples", &samples))
+        {
+            return nullptr;
+        }
+        AZStd::string error;
+        if (!IsaacLabBridge::Host::NativeHost::Instance().SetApplicationMultisampleSamples(
+                static_cast<std::uint32_t>(samples), error))
+        {
+            return RaiseRuntime(error);
+        }
+        Py_RETURN_NONE;
+    }
+
+    static PyObject* NativeGetApplicationMultisampleSamples(PyObject*, PyObject*)
+    {
+        return PyLong_FromUnsignedLong(
+            IsaacLabBridge::Host::NativeHost::Instance().GetApplicationMultisampleSamples());
     }
 
     static PyObject* NativeClose(PyObject*, PyObject*)
@@ -1550,6 +1583,10 @@ extern "C"
         { "get_world_transforms", reinterpret_cast<PyCFunction>(NativeGetWorldTransforms), METH_VARARGS | METH_KEYWORDS,
           "Read back current world matrices for the given ids as nested lists [N][4][4]." },
         { "close", NativeClose, METH_NOARGS, "Shut down the host (idempotent)." },
+        { "set_application_multisample_samples", (PyCFunction)NativeSetApplicationMultisampleSamples, METH_VARARGS,
+          "Set Atom application-level MSAA sample count (1/2/4/8). Rewrites supervariant and all scene pipelines." },
+        { "get_application_multisample_samples", (PyCFunction)NativeGetApplicationMultisampleSamples, METH_NOARGS,
+          "Return the Host application-level MSAA sample count last applied." },
         { "is_open", NativeIsOpen, METH_NOARGS, "Return True if the host is running." },
         { "pid", NativePid, METH_NOARGS, "Return the current process id." },
         { "window_handle", NativeWindowHandle, METH_NOARGS, "Return the default Atom window handle as an integer (0 if none)." },
