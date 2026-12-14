@@ -36,8 +36,14 @@ namespace IsaacLabBridge::Host
 
     AZ::RPI::Ptr<AZ::RPI::ParentPass> IsaacLabOffscreenRTPass::Recreate() const
     {
+        // PassDescriptor keeps the template PassData (default 512x512). Runtime
+        // ResizeOutput only updates this instance's m_passData; a naive Recreate
+        // would drop the camera resolution and break later submits with
+        // "attachment size 512x512 does not match declared WxH".
         AZ::RPI::PassDescriptor desc = GetPassDescriptor();
-        AZ::RPI::Ptr<AZ::RPI::ParentPass> pass = aznew IsaacLabOffscreenRTPass(desc);
+        AZ::RPI::Ptr<IsaacLabOffscreenRTPass> pass = aznew IsaacLabOffscreenRTPass(desc);
+        pass->m_passData = m_passData;
+        pass->OnUpdateOutputSize();
         return pass;
     }
 
