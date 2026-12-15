@@ -15,15 +15,50 @@
 #include <Atom/RPI.Public/RenderPipeline.h>
 #include <Atom/RPI.Public/RPISystemInterface.h>
 #include <Atom/RPI.Public/Scene.h>
+#include <Atom/RPI.Public/TiledAtlasRegistry.h>
 #include <Atom/RPI.Public/View.h>
 
 #include <Atom/RPI.Reflect/Asset/AssetUtils.h>
 #include <Atom/RPI.Reflect/Pass/RasterPassData.h>
 
+#include <cstring>
+
 namespace AZ
 {
     namespace RPI
     {
+        namespace
+        {
+            bool PassIsIsaacLabTiledGeometry(const char* passPathC)
+            {
+                return passPathC != nullptr &&
+                    (strstr(passPathC, "DepthPass") != nullptr ||
+                     strstr(passPathC, "OpaquePass.Forward") != nullptr ||
+                     strstr(passPathC, "IsaacLabIdPass") != nullptr);
+            }
+
+            void SubmitDrawListItems(
+                const RHI::FrameGraphExecuteContext& context,
+                const RenderPipeline* pipeline,
+                RHI::DrawListView drawList)
+            {
+                if (!pipeline || drawList.empty())
+                {
+                    return;
+                }
+                RHI::CommandList* commandList = context.GetCommandList();
+                for (uint32_t index = 0; index < static_cast<uint32_t>(drawList.size()); ++index)
+                {
+                    const RHI::DrawItemProperties& drawItemProperties = drawList[index];
+                    if (drawItemProperties.m_drawFilterMask & pipeline->GetDrawFilterMask())
+                    {
+                        commandList->Submit(
+                            drawItemProperties.m_item->GetDeviceDrawItem(context.GetDeviceIndex()), index);
+                    }
+                }
+            }
+        }
+
         // --- Creation & Initialization ---
 
         Ptr<RasterPass> RasterPass::Create(const PassDescriptor& descriptor)
@@ -226,7 +261,33 @@ namespace AZ
             DeclareAttachmentsToFrameGraph(frameGraph);
             DeclarePassDependenciesToFrameGraph(frameGraph);
             AddScopeQueryToFrameGraph(frameGraph);
-            frameGraph.SetEstimatedItemCount(static_cast<uint32_t>(m_drawListView.size()));
+            uint32_t estimated = static_cast<uint32_t>(m_drawListView.size());
+            // Tiled atlas cells use per-tile Views, not the pipeline default View that
+            // fills m_drawListView. Estimate from tile lists so the execute range is
+            // non-empty and BuildCommandListInternal still runs the per-tile loop.
+            if (estimated == 0 && m_pipeline != nullptr &&
+                PassIsIsaacLabTiledGeometry(GetPathName().GetCStr()))
+            {
+                TiledAtlasEntry atlas;
+                if (TiledAtlasRegistry::Instance().TryGetByPipeline(m_pipeline, atlas) &&
+                    atlas.m_tileViews.size() >= atlas.m_tileCount && atlas.m_tileCount > 0)
+                {
+                    for (uint32_t tile = 0; tile < atlas.m_tileCount; ++tile)
+                    {
+                        if (atlas.m_tileViews[tile])
+                        {
+                            estimated += static_cast<uint32_t>(
+                                atlas.m_tileViews[tile]->GetDrawList(m_drawListTag).size());
+                        }
+                    }
+                    if (estimated == 0)
+                    {
+                        // Still run the tiled loop (skybox may be the only content).
+                        estimated = atlas.m_tileCount;
+                    }
+                }
+            }
+            frameGraph.SetEstimatedItemCount(estimated);
         }
 
         void RasterPass::CompileResources(const RHI::FrameGraphCompileContext& context)
@@ -300,13 +361,74 @@ namespace AZ
         {
             RHI::CommandList* commandList = context.GetCommandList();
 
-            if (context.GetSubmitRange().m_startIndex != context.GetSubmitRange().m_endIndex)
+            if (context.GetSubmitRange().m_startIndex == context.GetSubmitRange().m_endIndex)
             {
-                commandList->SetViewport(m_viewportState);
-                commandList->SetScissor(m_scissorState);
-                SetSrgsForDraw(context);
-                SubmitDrawItems(context, context.GetSubmitRange().m_startIndex, context.GetSubmitRange().m_endIndex, 0);
+                return;
             }
+
+            // Product tiled path: same command list, per-tile viewport/scissor + View SRG.
+            // Submit each tile's own culled draw list only. Do not fall back to the
+            // parent/default View list: that draws the wrong env bodies with this
+            // tile's camera and was the swap_elev / yaw / pitch bottom-tile leak.
+            TiledAtlasEntry atlas;
+            const bool tiledGeometry =
+                m_pipeline != nullptr &&
+                PassIsIsaacLabTiledGeometry(GetPathName().GetCStr()) &&
+                TiledAtlasRegistry::Instance().TryGetByPipeline(m_pipeline, atlas) &&
+                atlas.m_tileCount > 0 &&
+                atlas.m_cols > 0 &&
+                atlas.m_tileWidth > 0 &&
+                atlas.m_tileHeight > 0 &&
+                atlas.m_tileViews.size() >= atlas.m_tileCount;
+
+            if (tiledGeometry)
+            {
+                if (context.GetSubmitRange().m_startIndex != 0)
+                {
+                    return;
+                }
+
+                for (uint32_t tile = 0; tile < atlas.m_tileCount; ++tile)
+                {
+                    ViewPtr tileView = atlas.m_tileViews[tile];
+                    if (!tileView)
+                    {
+                        continue;
+                    }
+
+                    const uint32_t col = tile % atlas.m_cols;
+                    const uint32_t row = tile / atlas.m_cols;
+                    const int x0 = static_cast<int>(col * atlas.m_tileWidth);
+                    const int y0 = static_cast<int>(row * atlas.m_tileHeight);
+                    const int x1 = x0 + static_cast<int>(atlas.m_tileWidth);
+                    const int y1 = y0 + static_cast<int>(atlas.m_tileHeight);
+
+                    commandList->SetViewport(RHI::Viewport(
+                        static_cast<float>(x0),
+                        static_cast<float>(x1),
+                        static_cast<float>(y0),
+                        static_cast<float>(y1)));
+                    commandList->SetScissor(RHI::Scissor(x0, y0, x1, y1));
+
+                    if (m_flags.m_bindViewSrg)
+                    {
+                        BindSrg(tileView->GetRHIShaderResourceGroup());
+                    }
+                    SetSrgsForDraw(context);
+
+                    RHI::DrawListView tileDrawList = tileView->GetDrawList(m_drawListTag);
+                    if (!tileDrawList.empty())
+                    {
+                        SubmitDrawListItems(context, m_pipeline, tileDrawList);
+                    }
+                }
+                return;
+            }
+
+            commandList->SetViewport(m_viewportState);
+            commandList->SetScissor(m_scissorState);
+            SetSrgsForDraw(context);
+            SubmitDrawItems(context, context.GetSubmitRange().m_startIndex, context.GetSubmitRange().m_endIndex, 0);
         }
     }   // namespace RPI
 }   // namespace AZ

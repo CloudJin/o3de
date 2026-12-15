@@ -11,6 +11,7 @@
 #include <Host/NativeHostSharedExportState.h>
 #include <chrono>
 #include <cctype>
+#include <cmath>
 
 #include <Atom/RPI.Public/Model/Model.h>
 #include <Atom/RPI.Public/Scene.h>
@@ -91,6 +92,7 @@
 #include <Atom/RPI.Public/ViewportContextBus.h>
 #include <Atom/Bootstrap/DefaultWindowBus.h>
 #include <Atom/RPI.Public/View.h>
+#include <Atom/RPI.Public/TiledAtlasRegistry.h>
 #include <Atom/RPI.Public/RPISystemInterface.h>
 #include <Atom/RPI.Public/Pass/PassSystemInterface.h>
 #include <Atom/RHI.Reflect/MultisampleState.h>
@@ -4340,6 +4342,136 @@ namespace IsaacLabBridge::Host
         return true;
     }
 
+    bool NativeHost::CreateOffscreenTiledView(std::int32_t viewId, const OffscreenTiledDesc& desc, AZStd::string& error)
+    {
+        if (!m_open)
+        {
+            error = "native host is not open";
+            return false;
+        }
+        if (viewId <= 0)
+        {
+            error = "view_id must be a positive integer";
+            return false;
+        }
+        if (desc.tileWidth <= 0 || desc.tileHeight <= 0)
+        {
+            error = "tiled offscreen tile width and height must be positive";
+            return false;
+        }
+        if (desc.tileCount == 0)
+        {
+            error = "tiled offscreen tile_count must be positive";
+            return false;
+        }
+
+        std::uint32_t cols = desc.cols;
+        std::uint32_t rows = desc.rows;
+        if (cols == 0)
+        {
+            cols = static_cast<std::uint32_t>(std::ceil(std::sqrt(static_cast<double>(desc.tileCount))));
+        }
+        if (rows == 0)
+        {
+            rows = static_cast<std::uint32_t>(
+                std::ceil(static_cast<double>(desc.tileCount) / static_cast<double>(cols)));
+        }
+        if (cols == 0 || rows == 0)
+        {
+            error = "tiled offscreen cols/rows must be positive";
+            return false;
+        }
+        if (cols * rows < desc.tileCount)
+        {
+            error = "tiled offscreen cols*rows is smaller than tile_count";
+            return false;
+        }
+
+        const std::int32_t atlasWidth = static_cast<std::int32_t>(cols) * desc.tileWidth;
+        const std::int32_t atlasHeight = static_cast<std::int32_t>(rows) * desc.tileHeight;
+        OffscreenDesc atlasDesc;
+        atlasDesc.width = atlasWidth;
+        atlasDesc.height = atlasHeight;
+        atlasDesc.pipelineTemplate = desc.pipelineTemplate.empty()
+            ? AZStd::string("IsaacLabOffscreenRT")
+            : desc.pipelineTemplate;
+
+        if (!CreateOffscreenView(viewId, atlasDesc, error))
+        {
+            return false;
+        }
+
+        AZStd::shared_ptr<OffscreenViewState> state;
+        {
+            AZStd::scoped_lock lock(m_offscreenMutex);
+            auto it = m_offscreenViews.find(viewId);
+            if (it == m_offscreenViews.end() || !it->second)
+            {
+                error = "tiled offscreen view missing after CreateOffscreenView";
+                return false;
+            }
+            state = it->second;
+        }
+
+        state->tiled = true;
+        state->tileWidth = desc.tileWidth;
+        state->tileHeight = desc.tileHeight;
+        state->tileCount = desc.tileCount;
+        state->tileCols = cols;
+        state->tileRows = rows;
+        state->tileViews.clear();
+        state->tileViews.reserve(desc.tileCount);
+
+        // Every atlas cell gets its own View. Do not reuse the pipeline default
+        // View as tile 0: that View can be overwritten by viewport/camera sync,
+        // which then poisons cull + View SRG for the whole atlas when any tile
+        // pose diverges (phase-1 swap_elev / yaw / pitch leak).
+        for (std::uint32_t tile = 0; tile < desc.tileCount; ++tile)
+        {
+            auto tileView = AZ::RPI::View::CreateView(
+                AZ::Name(AZStd::string::format("IsaacLabOffscreenTile_%d_%u", viewId, tile)),
+                AZ::RPI::View::UsageCamera);
+            if (!tileView)
+            {
+                AZStd::string destroyError;
+                DestroyOffscreenView(viewId, destroyError);
+                error = "failed to create tiled offscreen tile View";
+                return false;
+            }
+            if (state->view)
+            {
+                tileView->SetWorldToViewMatrix(state->view->GetWorldToViewMatrix());
+                tileView->SetViewToClipMatrix(state->view->GetViewToClipMatrix());
+            }
+            state->tileViews.push_back(tileView);
+        }
+
+        AZ::RPI::TiledAtlasEntry entry;
+        entry.m_pipelineName = state->pipeline ? state->pipeline->GetId() : AZ::Name(state->pipelineName.c_str());
+        entry.m_pipeline = state->pipeline.get();
+        entry.m_tileCount = desc.tileCount;
+        entry.m_cols = cols;
+        entry.m_rows = rows;
+        entry.m_tileWidth = static_cast<std::uint32_t>(desc.tileWidth);
+        entry.m_tileHeight = static_cast<std::uint32_t>(desc.tileHeight);
+        entry.m_tileViews = state->tileViews;
+        AZ::RPI::TiledAtlasRegistry::Instance().Register(AZStd::move(entry));
+
+        AZ_Printf(
+            "NativeHost",
+            "CreateOffscreenTiledView view_id=%d atlas=%dx%d tiles=%u grid=%ux%u tile=%dx%d pipeline=%s\n",
+            viewId,
+            atlasWidth,
+            atlasHeight,
+            desc.tileCount,
+            cols,
+            rows,
+            desc.tileWidth,
+            desc.tileHeight,
+            state->pipelineName.c_str());
+        return true;
+    }
+
     bool NativeHost::SetOffscreenCameraPose(
         std::int32_t viewId,
         const float posXyz[3],
@@ -4400,6 +4532,11 @@ namespace IsaacLabBridge::Host
                 return false;
             }
             state = it->second;
+        }
+        if (state->tiled)
+        {
+            error = "tiled offscreen view requires set_offscreen_tile_camera_pose";
+            return false;
         }
         if (!state->view)
         {
@@ -4544,6 +4681,12 @@ namespace IsaacLabBridge::Host
             }
             state = it->second;
         }
+        if (state->tiled)
+        {
+            error = "tiled offscreen view requires set_offscreen_tile_camera_projection "
+                    "(width/height must be the tile size, not the atlas)";
+            return false;
+        }
         if (!state->view)
         {
             error = "offscreen view has no Atom View";
@@ -4623,6 +4766,256 @@ namespace IsaacLabBridge::Host
             viewId, fx, fy, cx, cy, nearZ, farZ, width, height,
             squarePixels ? 1 : 0, centeredPrincipal ? 1 : 0, usedCustomFrustum ? 1 : 0,
             left, right, bottom, top);
+        return true;
+    }
+
+    bool NativeHost::SetOffscreenTileCameraPose(
+        std::int32_t viewId,
+        std::uint32_t tileIndex,
+        const float posXyz[3],
+        const float quatXyzw[4],
+        OffscreenCameraPoseInfo& info,
+        AZStd::string& error)
+    {
+        info = OffscreenCameraPoseInfo{};
+        if (!m_open)
+        {
+            error = "native host is not open";
+            return false;
+        }
+        if (!posXyz || !quatXyzw)
+        {
+            error = "set_offscreen_tile_camera_pose requires pos_xyz[3] and quat_xyzw[4]";
+            return false;
+        }
+        for (int i = 0; i < 3; ++i)
+        {
+            if (!std::isfinite(posXyz[i]))
+            {
+                error = "camera position must be finite";
+                return false;
+            }
+            info.inputPos[i] = posXyz[i];
+        }
+        for (int i = 0; i < 4; ++i)
+        {
+            if (!std::isfinite(quatXyzw[i]))
+            {
+                error = "camera quaternion must be finite";
+                return false;
+            }
+            info.inputQuatXyzw[i] = quatXyzw[i];
+        }
+        const float quatNormSq =
+            quatXyzw[0] * quatXyzw[0] + quatXyzw[1] * quatXyzw[1] +
+            quatXyzw[2] * quatXyzw[2] + quatXyzw[3] * quatXyzw[3];
+        if (std::fabs(quatNormSq - 1.0f) > QuatNormTolerance)
+        {
+            error = "camera quaternion is not unit length (xyzw, tolerance 1e-4)";
+            return false;
+        }
+
+        AZStd::shared_ptr<OffscreenViewState> state;
+        {
+            AZStd::scoped_lock lock(m_offscreenMutex);
+            auto it = m_offscreenViews.find(viewId);
+            if (it == m_offscreenViews.end() || !it->second)
+            {
+                error = "offscreen view does not exist";
+                return false;
+            }
+            if (it->second->destroying.load())
+            {
+                error = "offscreen view is being destroyed";
+                return false;
+            }
+            state = it->second;
+        }
+        if (!state->tiled)
+        {
+            error = "set_offscreen_tile_camera_pose requires a tiled offscreen view";
+            return false;
+        }
+        if (tileIndex >= state->tileCount || tileIndex >= state->tileViews.size() || !state->tileViews[tileIndex])
+        {
+            error = AZStd::string::format(
+                "tile_index %u out of range for tiled view (tile_count=%u)",
+                tileIndex,
+                state->tileCount);
+            return false;
+        }
+
+        AZ::RPI::ViewPtr view = state->tileViews[tileIndex];
+        const AZ::Quaternion quatWorld(quatXyzw[0], quatXyzw[1], quatXyzw[2], quatXyzw[3]);
+        const AZ::Quaternion quatWorldN = quatWorld.GetNormalized();
+        const AZ::Quaternion quatBasis = AZ::Quaternion::CreateRotationZ(-AZ::Constants::HalfPi);
+        const AZ::Quaternion quatAtom = (quatWorldN * quatBasis).GetNormalized();
+        const AZ::Vector3 translation(posXyz[0], posXyz[1], posXyz[2]);
+        const AZ::Transform cameraTm =
+            AZ::Transform::CreateFromQuaternionAndTranslation(quatAtom, translation).GetOrthogonalized();
+        const AZ::Matrix3x4 cameraTransform = AZ::Matrix3x4::CreateFromTransform(cameraTm);
+        view->SetCameraTransform(cameraTransform);
+        // Phase-0 required UpdateSrg after pose/projection so SkyBox/geometry bind
+        // this frame's matrices, not the previous frame's cached View SRG values.
+        view->UpdateSrg();
+
+        info.basisQuatXyzw[0] = quatBasis.GetX();
+        info.basisQuatXyzw[1] = quatBasis.GetY();
+        info.basisQuatXyzw[2] = quatBasis.GetZ();
+        info.basisQuatXyzw[3] = quatBasis.GetW();
+        info.appliedQuatXyzw[0] = quatAtom.GetX();
+        info.appliedQuatXyzw[1] = quatAtom.GetY();
+        info.appliedQuatXyzw[2] = quatAtom.GetZ();
+        info.appliedQuatXyzw[3] = quatAtom.GetW();
+        const AZ::Matrix3x3 rot = AZ::Matrix3x3::CreateFromQuaternion(quatAtom);
+        for (int r = 0; r < 3; ++r)
+        {
+            for (int c = 0; c < 3; ++c)
+            {
+                info.appliedRotation3x3[r * 3 + c] = rot.GetElement(r, c);
+            }
+        }
+        cameraTransform.StoreToRowMajorFloat12(info.atomCameraTransform3x4);
+        const AZ::Matrix4x4 viewToWorldLive = view->GetViewToWorldMatrix();
+        const AZ::Matrix4x4 worldToViewLive = view->GetWorldToViewMatrix();
+        for (int r = 0; r < 4; ++r)
+        {
+            for (int c = 0; c < 4; ++c)
+            {
+                info.viewToWorld[r * 4 + c] = viewToWorldLive.GetElement(r, c);
+                info.worldToView[r * 4 + c] = worldToViewLive.GetElement(r, c);
+            }
+        }
+        return true;
+    }
+
+    bool NativeHost::SetOffscreenTileCameraProjection(
+        std::int32_t viewId,
+        std::uint32_t tileIndex,
+        float fx,
+        float fy,
+        float cx,
+        float cy,
+        float nearZ,
+        float farZ,
+        std::int32_t width,
+        std::int32_t height,
+        OffscreenCameraProjectionInfo& info,
+        AZStd::string& error)
+    {
+        info = OffscreenCameraProjectionInfo{};
+        if (!m_open)
+        {
+            error = "native host is not open";
+            return false;
+        }
+        if (!(std::isfinite(fx) && fx > 0.0f && std::isfinite(fy) && fy > 0.0f &&
+              std::isfinite(cx) && std::isfinite(cy) &&
+              std::isfinite(nearZ) && std::isfinite(farZ) && nearZ > 0.0f && farZ > nearZ))
+        {
+            error = "projection requires finite fx,fy>0, finite cx,cy, and 0<near<far";
+            return false;
+        }
+        if (width <= 0 || height <= 0)
+        {
+            error = "projection width and height must be positive";
+            return false;
+        }
+
+        AZStd::shared_ptr<OffscreenViewState> state;
+        {
+            AZStd::scoped_lock lock(m_offscreenMutex);
+            auto it = m_offscreenViews.find(viewId);
+            if (it == m_offscreenViews.end() || !it->second)
+            {
+                error = "offscreen view does not exist";
+                return false;
+            }
+            if (it->second->destroying.load())
+            {
+                error = "offscreen view is being destroyed";
+                return false;
+            }
+            state = it->second;
+        }
+        if (!state->tiled)
+        {
+            error = "set_offscreen_tile_camera_projection requires a tiled offscreen view";
+            return false;
+        }
+        if (tileIndex >= state->tileCount || tileIndex >= state->tileViews.size() || !state->tileViews[tileIndex])
+        {
+            error = AZStd::string::format(
+                "tile_index %u out of range for tiled view (tile_count=%u)",
+                tileIndex,
+                state->tileCount);
+            return false;
+        }
+        if (width != state->tileWidth || height != state->tileHeight)
+        {
+            error = AZStd::string::format(
+                "tiled projection width/height %dx%d does not match tile %dx%d (atlas is %dx%d)",
+                width,
+                height,
+                state->tileWidth,
+                state->tileHeight,
+                state->width,
+                state->height);
+            return false;
+        }
+
+        AZ::RPI::ViewPtr view = state->tileViews[tileIndex];
+        const float left = nearZ * (0.0f - cx) / fx;
+        const float right = nearZ * (static_cast<float>(width) - cx) / fx;
+        const float bottom = nearZ * (cy - static_cast<float>(height)) / fy;
+        const float top = nearZ * (cy - 0.0f) / fy;
+        if (!(right > left && top > bottom))
+        {
+            error = "computed view frustum is degenerate (check fx,fy,cx,cy,width,height)";
+            return false;
+        }
+
+        const bool squarePixels = std::fabs(fx - fy) <= 1.0e-4f * (std::fabs(fx) + std::fabs(fy) + 1.0f);
+        const bool centeredPrincipal =
+            std::fabs(cx - 0.5f * static_cast<float>(width)) <= 0.5f &&
+            std::fabs(cy - 0.5f * static_cast<float>(height)) <= 0.5f;
+        const bool usedCustomFrustum = !squarePixels || !centeredPrincipal;
+
+        AZ::Matrix4x4 viewToClip = AZ::Matrix4x4::CreateIdentity();
+        if (!AZ::MakeFrustumMatrixRH(viewToClip, left, right, bottom, top, nearZ, farZ, true))
+        {
+            error = "MakeFrustumMatrixRH failed; custom projection is fail-closed";
+            return false;
+        }
+        view->SetViewToClipMatrix(viewToClip);
+        view->UpdateSrg();
+
+        info.fx = fx;
+        info.fy = fy;
+        info.cx = cx;
+        info.cy = cy;
+        info.nearZ = nearZ;
+        info.farZ = farZ;
+        info.width = width;
+        info.height = height;
+        info.reverseDepth = true;
+        info.squarePixels = squarePixels;
+        info.centeredPrincipal = centeredPrincipal;
+        info.usedCustomFrustum = usedCustomFrustum;
+        info.left = left;
+        info.right = right;
+        info.bottom = bottom;
+        info.top = top;
+        const AZ::Matrix4x4 viewToClipLive = view->GetViewToClipMatrix();
+        const AZ::Matrix4x4 worldToClipLive = view->GetWorldToClipMatrix();
+        for (int r = 0; r < 4; ++r)
+        {
+            for (int c = 0; c < 4; ++c)
+            {
+                info.viewToClip[r * 4 + c] = viewToClipLive.GetElement(r, c);
+                info.worldToClip[r * 4 + c] = worldToClipLive.GetElement(r, c);
+            }
+        }
         return true;
     }
 
@@ -4778,6 +5171,19 @@ namespace IsaacLabBridge::Host
                 if (entry.second)
                 {
                     entry.second->destroying.store(true, AZStd::memory_order_release);
+                    if (entry.second->tiled)
+                    {
+                        if (entry.second->pipeline)
+                        {
+                            AZ::RPI::TiledAtlasRegistry::Instance().UnregisterByPipeline(
+                                entry.second->pipeline.get());
+                        }
+                        else if (!entry.second->pipelineName.empty())
+                        {
+                            AZ::RPI::TiledAtlasRegistry::Instance().UnregisterByPipelineName(
+                                AZ::Name(entry.second->pipelineName.c_str()));
+                        }
+                    }
                     if (entry.second->pipeline)
                     {
                         pipelines.push_back(entry.second->pipeline);
@@ -4894,6 +5300,18 @@ namespace IsaacLabBridge::Host
             }
             it->second->destroying.store(true, AZStd::memory_order_release);
             pipeline = it->second->pipeline;
+            if (it->second->tiled)
+            {
+                if (pipeline)
+                {
+                    AZ::RPI::TiledAtlasRegistry::Instance().UnregisterByPipeline(pipeline.get());
+                }
+                else if (!it->second->pipelineName.empty())
+                {
+                    AZ::RPI::TiledAtlasRegistry::Instance().UnregisterByPipelineName(
+                        AZ::Name(it->second->pipelineName.c_str()));
+                }
+            }
             for (auto& entry : m_offscreenCaptures)
             {
                 auto& capture = entry.second;

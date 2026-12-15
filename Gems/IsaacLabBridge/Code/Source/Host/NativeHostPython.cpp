@@ -1099,6 +1099,199 @@ extern "C"
         Py_RETURN_NONE;
     }
 
+    static PyObject* NativeCreateOffscreenTiledView(PyObject*, PyObject* args, PyObject* kwargs)
+    {
+        static const char* kwlist[] = {
+            "view_id", "tile_width", "tile_height", "tile_count", "cols", "rows", "pipeline_template", nullptr
+        };
+        int viewId = 0;
+        int tileWidth = 0;
+        int tileHeight = 0;
+        int tileCount = 0;
+        int cols = 0;
+        int rows = 0;
+        const char* pipelineTemplate = "IsaacLabOffscreenRT";
+        if (!PyArg_ParseTupleAndKeywords(
+                args,
+                kwargs,
+                "iiii|iis:create_offscreen_tiled_view",
+                const_cast<char**>(kwlist),
+                &viewId,
+                &tileWidth,
+                &tileHeight,
+                &tileCount,
+                &cols,
+                &rows,
+                &pipelineTemplate))
+        {
+            return nullptr;
+        }
+        IsaacLabBridge::Host::NativeHost::OffscreenTiledDesc desc;
+        desc.tileWidth = tileWidth;
+        desc.tileHeight = tileHeight;
+        desc.tileCount = static_cast<std::uint32_t>(tileCount);
+        desc.cols = cols > 0 ? static_cast<std::uint32_t>(cols) : 0u;
+        desc.rows = rows > 0 ? static_cast<std::uint32_t>(rows) : 0u;
+        if (pipelineTemplate && pipelineTemplate[0] != '\0')
+        {
+            desc.pipelineTemplate = pipelineTemplate;
+        }
+        AZStd::string error;
+        if (!IsaacLabBridge::Host::NativeHost::Instance().CreateOffscreenTiledView(viewId, desc, error))
+        {
+            return RaiseRuntime(error);
+        }
+        Py_RETURN_NONE;
+    }
+
+    static PyObject* NativeSetOffscreenTileCameraPose(PyObject*, PyObject* args, PyObject* kwargs)
+    {
+        static const char* kwlist[] = { "view_id", "tile_index", "pos_xyz", "quat_xyzw", nullptr };
+        int viewId = 0;
+        int tileIndex = 0;
+        PyObject* posObj = nullptr;
+        PyObject* quatObj = nullptr;
+        if (!PyArg_ParseTupleAndKeywords(
+                args,
+                kwargs,
+                "iiOO:set_offscreen_tile_camera_pose",
+                const_cast<char**>(kwlist),
+                &viewId,
+                &tileIndex,
+                &posObj,
+                &quatObj))
+        {
+            return nullptr;
+        }
+        float pos[3];
+        float quat[4];
+        if (!ParseFloatVec(posObj, "pos_xyz", pos, 3) || !ParseFloatVec(quatObj, "quat_xyzw", quat, 4))
+        {
+            return nullptr;
+        }
+        IsaacLabBridge::Host::NativeHost::OffscreenCameraPoseInfo info;
+        AZStd::string error;
+        if (!IsaacLabBridge::Host::NativeHost::Instance().SetOffscreenTileCameraPose(
+                viewId, static_cast<std::uint32_t>(tileIndex), pos, quat, info, error))
+        {
+            return RaiseRuntime(error);
+        }
+        PyObject* dict = PyDict_New();
+        if (dict == nullptr)
+        {
+            return nullptr;
+        }
+        auto setStr = [&](const char* key, const char* value) {
+            PyObject* s = PyUnicode_FromString(value);
+            PyDict_SetItemString(dict, key, s);
+            Py_DECREF(s);
+        };
+        auto setList = [&](const char* key, const float* values, int n) {
+            PyObject* list = FloatList(values, n);
+            PyDict_SetItemString(dict, key, list);
+            Py_DECREF(list);
+        };
+        setStr("input_convention", "world");
+        setStr("input_quat_name", "quat_w_world");
+        setStr("change_of_basis", "R_atom = R_world * RotZ(-pi/2); translation unchanged");
+        PyDict_SetItemString(dict, "tile_index", PyLong_FromLong(tileIndex));
+        setList("input_pos_xyz", info.inputPos, 3);
+        setList("input_quat_xyzw", info.inputQuatXyzw, 4);
+        setList("basis_quat_xyzw", info.basisQuatXyzw, 4);
+        setList("applied_quat_xyzw", info.appliedQuatXyzw, 4);
+        return dict;
+    }
+
+    static PyObject* NativeSetOffscreenTileCameraProjection(PyObject*, PyObject* args, PyObject* kwargs)
+    {
+        static const char* kwlist[] = {
+            "view_id", "tile_index", "fx", "fy", "cx", "cy", "near", "far", "width", "height", nullptr
+        };
+        int viewId = 0;
+        int tileIndex = 0;
+        int width = 0;
+        int height = 0;
+        float fx = 0.f;
+        float fy = 0.f;
+        float cx = 0.f;
+        float cy = 0.f;
+        float nearZ = 0.f;
+        float farZ = 0.f;
+        if (!PyArg_ParseTupleAndKeywords(
+                args,
+                kwargs,
+                "iiffffffii:set_offscreen_tile_camera_projection",
+                const_cast<char**>(kwlist),
+                &viewId,
+                &tileIndex,
+                &fx,
+                &fy,
+                &cx,
+                &cy,
+                &nearZ,
+                &farZ,
+                &width,
+                &height))
+        {
+            return nullptr;
+        }
+        IsaacLabBridge::Host::NativeHost::OffscreenCameraProjectionInfo info;
+        AZStd::string error;
+        if (!IsaacLabBridge::Host::NativeHost::Instance().SetOffscreenTileCameraProjection(
+                viewId,
+                static_cast<std::uint32_t>(tileIndex),
+                fx,
+                fy,
+                cx,
+                cy,
+                nearZ,
+                farZ,
+                width,
+                height,
+                info,
+                error))
+        {
+            return RaiseRuntime(error);
+        }
+        PyObject* dict = Py_BuildValue(
+            "{s:i,s:d,s:d,s:d,s:d,s:d,s:d,s:i,s:i,s:N,s:N,s:N,s:N,s:d,s:d,s:d,s:d}",
+            "tile_index",
+            tileIndex,
+            "fx",
+            static_cast<double>(info.fx),
+            "fy",
+            static_cast<double>(info.fy),
+            "cx",
+            static_cast<double>(info.cx),
+            "cy",
+            static_cast<double>(info.cy),
+            "near",
+            static_cast<double>(info.nearZ),
+            "far",
+            static_cast<double>(info.farZ),
+            "width",
+            info.width,
+            "height",
+            info.height,
+            "reverse_depth",
+            PyBool_FromLong(info.reverseDepth ? 1 : 0),
+            "square_pixels",
+            PyBool_FromLong(info.squarePixels ? 1 : 0),
+            "centered_principal",
+            PyBool_FromLong(info.centeredPrincipal ? 1 : 0),
+            "used_custom_frustum",
+            PyBool_FromLong(info.usedCustomFrustum ? 1 : 0),
+            "left",
+            static_cast<double>(info.left),
+            "right",
+            static_cast<double>(info.right),
+            "bottom",
+            static_cast<double>(info.bottom),
+            "top",
+            static_cast<double>(info.top));
+        return dict;
+    }
+
     static PyObject* NativeDestroyOffscreenView(PyObject*, PyObject* args)
     {
         int viewId = 0;
@@ -1605,8 +1798,14 @@ extern "C"
           "Set the offscreen View pose from quat_w_world (convention=world: +X forward / +Z up / +Y left). Applies a fixed RotZ(-pi/2) to Atom SetCameraTransform. Returns a dict of the applied conversion." },
         { "set_offscreen_camera_projection", reinterpret_cast<PyCFunction>(NativeSetOffscreenCameraProjection), METH_VARARGS | METH_KEYWORDS,
           "Set the offscreen View projection from fx,fy,cx,cy,near,far,width,height via SetViewToClipMatrix (reverse-Z MakeFrustumMatrixRH). width/height must match the view." },
+        { "set_offscreen_tile_camera_pose", reinterpret_cast<PyCFunction>(NativeSetOffscreenTileCameraPose), METH_VARARGS | METH_KEYWORDS,
+          "Set one tiled atlas cell pose (quat_w_world). Requires create_offscreen_tiled_view." },
+        { "set_offscreen_tile_camera_projection", reinterpret_cast<PyCFunction>(NativeSetOffscreenTileCameraProjection), METH_VARARGS | METH_KEYWORDS,
+          "Set one tiled atlas cell projection. width/height must equal the tile size, not the atlas." },
         { "create_offscreen_view", reinterpret_cast<PyCFunction>(NativeCreateOffscreenView), METH_VARARGS | METH_KEYWORDS,
           "Create an offscreen MainPipelineRenderToTexture view on the existing singleton NativeHost. Does not start a second Host." },
+        { "create_offscreen_tiled_view", reinterpret_cast<PyCFunction>(NativeCreateOffscreenTiledView), METH_VARARGS | METH_KEYWORDS,
+          "Create one atlas offscreen pipeline with N tile Views (product tiled path)." },
         { "destroy_offscreen_view", NativeDestroyOffscreenView, METH_VARARGS,
           "Destroy an offscreen RTT view created by create_offscreen_view." },
         { "submit_offscreen_shared_export", reinterpret_cast<PyCFunction>(NativeSubmitOffscreenSharedExport), METH_VARARGS | METH_KEYWORDS,

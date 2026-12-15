@@ -34,6 +34,14 @@ namespace IsaacLabBridge
             std::int32_t viewId = 0;
             std::int32_t width = 0;
             std::int32_t height = 0;
+            //! When tiled: width/height are atlas size; tile* describe each env cell.
+            bool tiled = false;
+            std::int32_t tileWidth = 0;
+            std::int32_t tileHeight = 0;
+            std::uint32_t tileCount = 0;
+            std::uint32_t tileCols = 0;
+            std::uint32_t tileRows = 0;
+            AZStd::vector<AZ::RPI::ViewPtr> tileViews;
             AZStd::string pipelineTemplate;
             AZStd::string pipelineName;
             AZ::RPI::RenderPipelinePtr pipeline;

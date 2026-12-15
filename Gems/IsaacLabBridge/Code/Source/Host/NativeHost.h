@@ -120,6 +120,18 @@ namespace IsaacLabBridge::Host
             AZStd::string pipelineTemplate{ "MainPipelineRenderToTexture" };
         };
 
+        //! One atlas offscreen target with N tile Views (product tiled path).
+        //! Atlas size is (cols * tileWidth, rows * tileHeight).
+        struct OffscreenTiledDesc
+        {
+            std::int32_t tileWidth = 0;
+            std::int32_t tileHeight = 0;
+            std::uint32_t tileCount = 0;
+            std::uint32_t cols = 0; //!< 0 = ceil(sqrt(tileCount))
+            std::uint32_t rows = 0; //!< 0 = ceil(tileCount / cols)
+            AZStd::string pipelineTemplate{ "IsaacLabOffscreenRT" };
+        };
+
         enum class OffscreenReadbackState : std::uint32_t
         {
             Idle = 0,
@@ -255,6 +267,8 @@ namespace IsaacLabBridge::Host
         //! scene on this singleton Host. Does not start a second Atom Host. The live pass tree must
         //! be dumped after Tick() — do not treat the R00 window 1920x1080 path as the RTT contract.
         bool CreateOffscreenView(std::int32_t viewId, const OffscreenDesc& desc, AZStd::string& error);
+        //! Product tiled path: one atlas pipeline + N tile Views. Keeps CreateOffscreenView for serial.
+        bool CreateOffscreenTiledView(std::int32_t viewId, const OffscreenTiledDesc& desc, AZStd::string& error);
         bool DestroyOffscreenView(std::int32_t viewId, AZStd::string& error);
 
         //! Submit CapturePassAttachmentWithCallback for exactly one AOV. Does not pump Tick.
@@ -375,12 +389,36 @@ namespace IsaacLabBridge::Host
             OffscreenCameraPoseInfo& info,
             AZStd::string& error);
 
+        //! Tiled product path: pose one atlas cell. tileIndex is row-major env index.
+        bool SetOffscreenTileCameraPose(
+            std::int32_t viewId,
+            std::uint32_t tileIndex,
+            const float posXyz[3],
+            const float quatXyzw[4],
+            OffscreenCameraPoseInfo& info,
+            AZStd::string& error);
+
         //! R02 / PTC-29: pinhole projection (fx, fy, cx, cy) on the offscreen View via
         //! SetViewToClipMatrix (reverse-Z RH, matching CameraComponentController).
         //! width/height must match the view created by CreateOffscreenView. Non-square
         //! pixels (fx != fy) or a non-centered principal point use MakeFrustumMatrixRH.
         bool SetOffscreenCameraProjection(
             std::int32_t viewId,
+            float fx,
+            float fy,
+            float cx,
+            float cy,
+            float nearZ,
+            float farZ,
+            std::int32_t width,
+            std::int32_t height,
+            OffscreenCameraProjectionInfo& info,
+            AZStd::string& error);
+
+        //! Tiled product path: projection width/height must equal the tile size, not the atlas.
+        bool SetOffscreenTileCameraProjection(
+            std::int32_t viewId,
+            std::uint32_t tileIndex,
             float fx,
             float fy,
             float cx,
