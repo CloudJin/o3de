@@ -217,6 +217,17 @@ namespace AZ
         void FullscreenTrianglePass::InitializeInternal()
         {
             BuildRenderAttachmentConfiguration();
+
+            // m_shader may be null when LoadShader failed (e.g. asset not ready).
+            // Guard before GetSupervariantIndex — previously AV at [rcx+0x220].
+            if (m_shader == nullptr)
+            {
+                AZ_Error("PassSystem", false, "[FullscreenTrianglePass '%s']: Shader not loaded!",
+                    GetPathName().GetCStr());
+                RenderPass::InitializeInternal();
+                return;
+            }
+
             if (m_shader->GetSupervariantIndex() != m_shader->GetAsset()->GetSupervariantIndex(GetSuperVariantName()))
             {
                 LoadShader();
@@ -318,17 +329,22 @@ namespace AZ
         {
             RHI::CommandList* commandList = context.GetCommandList();
 
-            // Product tiled path for SkyBox: per-tile viewport + scissor + View SRG.
-            // Full-atlas viewport with scissor-only maps NDC across the whole atlas, so
-            // same-orientation tile cameras (phase-1 multi-env back) become four quadrants
-            // of one continuous sky. Phase-0 hid this because its four cameras used
-            // different orientations. Match RasterPass: remap full NDC into each tile.
+            // Product tiled path for SkyBox and CameraMotionVector: per-tile viewport +
+            // scissor + View SRG. Full-atlas viewport with scissor-only maps NDC across the
+            // whole atlas, so same-orientation tile cameras (phase-1 multi-env back) become
+            // four quadrants of one continuous sky. CameraMotionVector likewise needs each
+            // tile's own previous/current view-projection (stored on that tile View); a single
+            // default View SRG would mix matrices across env cameras. Match RasterPass: remap
+            // full NDC into each tile. CameraMotionVector.azsl loads m_depthStencil using
+            // SV_Position (exact atlas texel) so no per-tile PassSrg constant mutation is
+            // needed in the Execute phase.
             TiledAtlasEntry atlas;
             const char* pathC = GetPathName().GetCStr();
-            const bool tiledSkyBox =
+            const bool isCameraMotion = pathC != nullptr && strstr(pathC, "CameraMotionVector") != nullptr;
+            const bool tiledFullscreenViewSrg =
                 m_pipeline != nullptr &&
                 pathC != nullptr &&
-                strstr(pathC, "SkyBox") != nullptr &&
+                (strstr(pathC, "SkyBox") != nullptr || isCameraMotion) &&
                 TiledAtlasRegistry::Instance().TryGetByPipeline(m_pipeline, atlas) &&
                 atlas.m_tileCount > 0 &&
                 atlas.m_cols > 0 &&
@@ -336,7 +352,7 @@ namespace AZ
                 atlas.m_tileHeight > 0 &&
                 atlas.m_tileViews.size() >= atlas.m_tileCount;
 
-            if (tiledSkyBox)
+            if (tiledFullscreenViewSrg)
             {
                 for (uint32_t tile = 0; tile < atlas.m_tileCount; ++tile)
                 {

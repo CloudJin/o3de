@@ -62,6 +62,13 @@ namespace AZ
                 SetViewToClipMatrix(AZ::Matrix4x4::CreateIdentity());
             }
 
+            // Initialize previous-frame matrices so no member is left uninitialized.
+            // m_hasPreviousMatrices stays false until the first UpdateSrg() seeds them
+            // from the first rendered pose/projection.
+            m_worldToViewPrevMatrix = m_worldToViewMatrix;
+            m_viewToClipPrevMatrix = m_viewToClipMatrix;
+            m_worldToClipPrevMatrixWithOffset = m_worldToClipMatrix;
+
             TryCreateShaderResourceGroup();
 
 #if AZ_TRAIT_MASKED_OCCLUSION_CULLING_SUPPORTED
@@ -653,6 +660,13 @@ namespace AZ
 
         void View::UpdateSrg()
         {
+            if (!m_hasPreviousMatrices)
+            {
+                m_worldToViewPrevMatrix = m_worldToViewMatrix;
+                m_viewToClipPrevMatrix = m_viewToClipMatrix;
+                m_hasPreviousMatrices = true;
+            }
+
             if (m_clipSpaceOffset.IsZero())
             {
                 m_worldToClipPrevMatrixWithOffset = m_viewToClipPrevMatrix * m_worldToViewPrevMatrix;

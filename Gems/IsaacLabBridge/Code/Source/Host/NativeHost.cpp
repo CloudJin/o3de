@@ -4855,9 +4855,11 @@ namespace IsaacLabBridge::Host
             AZ::Transform::CreateFromQuaternionAndTranslation(quatAtom, translation).GetOrthogonalized();
         const AZ::Matrix3x4 cameraTransform = AZ::Matrix3x4::CreateFromTransform(cameraTm);
         view->SetCameraTransform(cameraTransform);
-        // Phase-0 required UpdateSrg after pose/projection so SkyBox/geometry bind
-        // this frame's matrices, not the previous frame's cached View SRG values.
-        view->UpdateSrg();
+        // Do NOT call View::UpdateSrg here. Serial set_offscreen_camera_pose only updates
+        // the current WorldToView; the frame's Scene::UpdateSrgs writes View SRG and then
+        // copies current→previous. Calling UpdateSrg in this setter collapses previous=current
+        // before the next frame UpdateSrgs, which zeros CameraMotionVector for every tile.
+        // SkyBox/geometry bind the tile View SRG after that same frame UpdateSrgs.
 
         info.basisQuatXyzw[0] = quatBasis.GetX();
         info.basisQuatXyzw[1] = quatBasis.GetY();
@@ -4988,7 +4990,10 @@ namespace IsaacLabBridge::Host
             return false;
         }
         view->SetViewToClipMatrix(viewToClip);
-        view->UpdateSrg();
+        // Do NOT call View::UpdateSrg here (matches SetOffscreenCameraProjection and
+        // SetOffscreenTileCameraPose). Scene::UpdateSrgs calls UpdateSrg once per frame;
+        // calling it here queues an SRG compile with the pre-tick state and causes
+        // DeviceShaderResourceGroupPool::QueueForCompile to drop the frame's later update.
 
         info.fx = fx;
         info.fy = fy;

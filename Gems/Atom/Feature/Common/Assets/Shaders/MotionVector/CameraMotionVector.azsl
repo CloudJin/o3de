@@ -34,7 +34,10 @@ PSOutput MainPS(VSOutput IN)
 {
     PSOutput OUT;
 
-    float depth = PassSrg::m_depthStencil.Sample(PassSrg::PointSampler, IN.m_texCoord).r;
+    // Product tiled atlas: SV_Position gives the exact atlas texel matching the tile
+    // viewport, while IN.m_texCoord stays tile-local [0, 1]. Identical to PointSampler
+    // for serial because CameraMotion's SizeSource is this pass's Input attachment.
+    float depth = PassSrg::m_depthStencil.Load(int3(IN.m_position.xy, 0)).r;
 
     // If depth is 0, that means depth is on the far plane. This should be treated as being infinitely far
     // away, not actually on the far plane, because the infinitely far background shouldn't move as a result

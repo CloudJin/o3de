@@ -292,6 +292,11 @@ namespace AZ
 
             // Get the render pipeline id associated with this view if used as a shadow light view.
             RenderPipelineId m_shadowPassRenderpipelineId;
+
+            // Seeded on the first UpdateSrg() call so frame 0 uses current matrices as previous
+            // rather than uninitialized or pre-camera-setup matrices. Sits in existing tail
+            // padding of the 16-byte-aligned View (offset 4440 within sizeof(View) == 4448).
+            bool m_hasPreviousMatrices = false;
         };
 
         AZ_DEFINE_ENUM_BITWISE_OPERATORS(View::UsageFlags);
