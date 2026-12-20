@@ -491,6 +491,7 @@ namespace IsaacLabBridge::Host
         bool WaitForFinalGenerationReady(AZStd::string& error);
         bool EnsureBoundGenerationReady(AZStd::string& error) const;
         bool ApplyMappedMaterials(AZStd::string& error);
+        bool TagMappedMeshEnvironments(AZStd::string& error);
         bool ApplyPendingTransforms(AZStd::string& error);
 
         struct OffscreenViewState;

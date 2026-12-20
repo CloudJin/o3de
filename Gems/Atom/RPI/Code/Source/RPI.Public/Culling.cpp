@@ -301,6 +301,19 @@ namespace AZ
                         continue;
                     }
 
+                    // Tiled tile views keep only this environment's tagged meshes.
+                    // Shared cullables (sky, lights, uncloned statics) stay visible.
+                    // Views without an environment id, including serial_single_view, are unchanged.
+                    if (worklistData->m_view->HasIsaacLabEnvironmentId())
+                    {
+                        const uint32_t meshEnvironmentId = c->m_cullData.m_environmentId;
+                        if (meshEnvironmentId != Cullable::CullData::SharedEnvironmentId &&
+                            meshEnvironmentId != worklistData->m_view->GetIsaacLabEnvironmentId())
+                        {
+                            continue;
+                        }
+                    }
+
                     if (!parentNodeContainedInFrustum)
                     {
                         IntersectResult res = ShapeIntersection::Classify(worklistData->m_frustum, c->m_cullData.m_boundingSphere);

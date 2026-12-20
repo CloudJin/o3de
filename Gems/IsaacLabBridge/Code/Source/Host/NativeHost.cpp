@@ -1303,6 +1303,85 @@ namespace IsaacLabBridge::Host
             DestroyProbeEntities();
             return false;
         }
+        if (!TagMappedMeshEnvironments(error))
+        {
+            DestroyProbeEntities();
+            return false;
+        }
+        return true;
+    }
+
+    namespace
+    {
+        bool ParseMappedEnvironmentId(const AZStd::string& path, std::uint32_t& environmentId)
+        {
+            const AZStd::string token = "/env_";
+            const size_t tokenPos = path.find(token);
+            if (tokenPos == AZStd::string::npos)
+            {
+                return false;
+            }
+            size_t pos = tokenPos + token.size();
+            if (pos >= path.size() || path[pos] < '0' || path[pos] > '9')
+            {
+                return false;
+            }
+            std::uint32_t value = 0;
+            while (pos < path.size() && path[pos] >= '0' && path[pos] <= '9')
+            {
+                value = value * 10u + static_cast<std::uint32_t>(path[pos] - '0');
+                ++pos;
+            }
+            environmentId = value;
+            return true;
+        }
+    }
+
+    bool NativeHost::TagMappedMeshEnvironments(AZStd::string& error)
+    {
+        std::uint32_t taggedVisuals = 0;
+        std::uint32_t sharedVisuals = 0;
+        for (const auto& object : m_mappedObjects)
+        {
+            std::uint32_t environmentId = 0;
+            if (!ParseMappedEnvironmentId(object.path, environmentId))
+            {
+                sharedVisuals += static_cast<std::uint32_t>(object.visuals.size());
+                continue;
+            }
+            for (const auto& visual : object.visuals)
+            {
+                const AZ::Render::MeshFeatureProcessorInterface::MeshHandle* meshHandle = nullptr;
+                AZ::Render::MeshHandleStateRequestBus::EventResult(
+                    meshHandle, visual.entityId, &AZ::Render::MeshHandleStateRequestBus::Events::GetMeshHandle);
+                auto* featureProcessor =
+                    AZ::RPI::Scene::GetFeatureProcessorForEntity<AZ::Render::MeshFeatureProcessorInterface>(visual.entityId);
+                if (meshHandle == nullptr || !meshHandle->IsValid() || featureProcessor == nullptr)
+                {
+                    error = AZStd::string::format(
+                        "Mapped visual '%s' has no mesh handle; cannot assign environment id %u.",
+                        object.path.c_str(),
+                        environmentId);
+                    return false;
+                }
+                featureProcessor->SetEnvironmentId(*meshHandle, environmentId);
+                if (featureProcessor->GetEnvironmentId(*meshHandle) != environmentId)
+                {
+                    error = AZStd::string::format(
+                        "Mapped visual '%s' environment id write failed (wanted %u, got %u).",
+                        object.path.c_str(),
+                        environmentId,
+                        featureProcessor->GetEnvironmentId(*meshHandle));
+                    return false;
+                }
+                ++taggedVisuals;
+            }
+        }
+        AZ_Printf(
+            "NativeHost",
+            "TagMappedMeshEnvironments tagged=%u shared_uncloned=%u\n",
+            taggedVisuals,
+            sharedVisuals);
         return true;
     }
 
@@ -4443,6 +4522,8 @@ namespace IsaacLabBridge::Host
                 tileView->SetWorldToViewMatrix(state->view->GetWorldToViewMatrix());
                 tileView->SetViewToClipMatrix(state->view->GetViewToClipMatrix());
             }
+            // Tile index is the environment index. Empty atlas cells are not given a View.
+            tileView->SetIsaacLabEnvironmentId(tile);
             state->tileViews.push_back(tileView);
         }
 

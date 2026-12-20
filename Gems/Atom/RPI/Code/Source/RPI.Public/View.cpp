@@ -782,5 +782,27 @@ namespace AZ
             return m_shadowPassRenderpipelineId;
         }
 
+        void View::SetIsaacLabEnvironmentId(uint32_t environmentId)
+        {
+            m_hasIsaacLabEnvironmentId = true;
+            m_isaacLabEnvironmentId = environmentId;
+        }
+
+        void View::ClearIsaacLabEnvironmentId()
+        {
+            m_hasIsaacLabEnvironmentId = false;
+            m_isaacLabEnvironmentId = 0;
+        }
+
+        bool View::HasIsaacLabEnvironmentId() const
+        {
+            return m_hasIsaacLabEnvironmentId;
+        }
+
+        uint32_t View::GetIsaacLabEnvironmentId() const
+        {
+            return m_isaacLabEnvironmentId;
+        }
+
     } // namespace RPI
 } // namespace AZ
