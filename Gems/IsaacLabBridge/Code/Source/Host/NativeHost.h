@@ -216,6 +216,10 @@ namespace IsaacLabBridge::Host
         bool LoadMappedScene(const AZStd::string& descriptor, AZStd::string& error);
         bool GetMappedScene(AZStd::string& result, AZStd::string& error) const;
         bool GetMappedMaterials(AZStd::string& result, AZStd::string& error) const;
+        //! Runtime sky / IBL / Sun switch for the already loaded IsaacLabEmpty level.
+        //! JSON: skybox/diffuse/specular product paths, exposures, sun_enabled, sun_color, sun_intensity.
+        bool ApplyTaskLighting(const AZStd::string& descriptor, AZStd::string& error);
+        bool GetTaskLighting(AZStd::string& result, AZStd::string& error) const;
         //! Runtime write of already-loaded mapped Atom material properties (PTC-60).
         //! JSON: {"writes":[{"path":...,"visual_index":N,"slot":...,"base_color":[r,g,b]}, ...]}.
         //! First cut: base_color only; textured slots and unknown keys fail closed.
@@ -555,6 +559,7 @@ namespace IsaacLabBridge::Host
         //! PTC-74: opaque holder for runtime StreamingImage instances (defined in NativeHost.cpp).
         struct RuntimeUploadedTextureHold;
         AZStd::unique_ptr<RuntimeUploadedTextureHold> m_runtimeUploadedTextureHold;
+        AZStd::string m_taskLightingDescriptor;
 
         bool m_pendingOccupied = false;
         std::int64_t m_pendingFrameId = -1;

@@ -11,6 +11,7 @@ set(FILES
     Source/Host/NativeHostSharedExportState.h
     Source/Host/NativeHostVulkanSharedExport.cpp
     Source/Host/NativeHostPython.cpp
+    Source/Host/NativeHostTaskLighting.cpp
     Source/Host/IsaacLabOffscreenRTPass.h
     Source/Host/IsaacLabOffscreenRTPass.cpp
 )

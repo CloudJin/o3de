@@ -773,6 +773,38 @@ extern "C"
         return PyUnicode_FromStringAndSize(result.data(), static_cast<Py_ssize_t>(result.size()));
     }
 
+    static PyObject* NativeApplyTaskLighting(PyObject*, PyObject* args, PyObject* kwargs)
+    {
+        static const char* kwlist[] = { "descriptor", nullptr };
+        const char* descriptor = nullptr;
+        if (!PyArg_ParseTupleAndKeywords(
+                args, kwargs, "s:apply_task_lighting", const_cast<char**>(kwlist), &descriptor))
+        {
+            return nullptr;
+        }
+        AZStd::string error;
+        if (!IsaacLabBridge::Host::NativeHost::Instance().ApplyTaskLighting(descriptor, error))
+        {
+            if (error.find("descriptor") != AZStd::string::npos)
+            {
+                return RaiseValue(error);
+            }
+            return RaiseRuntime(error);
+        }
+        Py_RETURN_NONE;
+    }
+
+    static PyObject* NativeGetTaskLighting(PyObject*, PyObject*)
+    {
+        AZStd::string result;
+        AZStd::string error;
+        if (!IsaacLabBridge::Host::NativeHost::Instance().GetTaskLighting(result, error))
+        {
+            return RaiseRuntime(error);
+        }
+        return PyUnicode_FromStringAndSize(result.data(), static_cast<Py_ssize_t>(result.size()));
+    }
+
     static PyObject* NativeSetMappedMaterialProperties(PyObject*, PyObject* args, PyObject* kwargs)
     {
         static const char* kwlist[] = { "descriptor", nullptr };
@@ -1757,6 +1789,11 @@ extern "C"
           "Return JSON of actual mapped owner/visual entity IDs and model readiness." },
         { "get_mapped_materials", NativeGetMappedMaterials, METH_NOARGS,
           "Return JSON material property readback for the loaded mapped scene." },
+        { "apply_task_lighting", reinterpret_cast<PyCFunction>(NativeApplyTaskLighting),
+          METH_VARARGS | METH_KEYWORDS,
+          "Apply sky/IBL/Sun product paths and intensities from a JSON descriptor after IsaacLabEmpty is ready." },
+        { "get_task_lighting", NativeGetTaskLighting, METH_NOARGS,
+          "Return JSON readback of live Global Sky cubemap/IBL paths and Sun color/intensity." },
         { "set_mapped_material_properties", reinterpret_cast<PyCFunction>(NativeSetMappedMaterialProperties),
           METH_VARARGS | METH_KEYWORDS,
           "Write supported numeric properties onto already-loaded mapped Atom material instances. JSON descriptor writes array with path/visual_index/slot/base_color. Fail-closed." },
