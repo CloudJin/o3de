@@ -13,10 +13,14 @@
 #include <AtomLyIntegration/CommonFeatures/SkyBox/HDRiSkyboxBus.h>
 #include <AzCore/Component/ComponentApplicationBus.h>
 #include <AzCore/Component/Entity.h>
+#include <AzCore/Component/TransformBus.h>
 #include <AzCore/JSON/document.h>
 #include <AzCore/JSON/stringbuffer.h>
 #include <AzCore/JSON/writer.h>
 #include <AzCore/Math/Color.h>
+#include <AzCore/Math/Quaternion.h>
+#include <AzCore/Math/Transform.h>
+#include <AzCore/Math/Vector3.h>
 #include <AzCore/std/string/conversions.h>
 
 namespace IsaacLabBridge::Host
@@ -90,6 +94,39 @@ namespace IsaacLabBridge::Host
             return true;
         }
 
+        bool ReadOptionalBool(const rapidjson::Value& object, const char* key, bool defaultValue)
+        {
+            if (!object.HasMember(key) || !object[key].IsBool())
+            {
+                return defaultValue;
+            }
+            return object[key].GetBool();
+        }
+
+        bool ReadOptionalQuatXyzw(
+            const rapidjson::Value& object, const char* key, float (&xyzw)[4], AZStd::string& error)
+        {
+            if (!object.HasMember(key))
+            {
+                return false;
+            }
+            if (!object[key].IsArray() || object[key].Size() != 4)
+            {
+                error = AZStd::string("apply_task_lighting descriptor quat must be xyzw ") + key;
+                return false;
+            }
+            for (rapidjson::SizeType i = 0; i < 4; ++i)
+            {
+                if (!object[key][i].IsNumber())
+                {
+                    error = AZStd::string("apply_task_lighting descriptor quat is not numeric: ") + key;
+                    return false;
+                }
+                xyzw[i] = object[key][i].GetFloat();
+            }
+            return true;
+        }
+
         AZStd::string PathForCompare(AZStd::string path)
         {
             AZStd::to_lower(path.begin(), path.end());
@@ -132,6 +169,8 @@ namespace IsaacLabBridge::Host
         bool sunEnabled = false;
         float sunColor[3] = { 1.0f, 1.0f, 1.0f };
         float sunIntensity = 0.0f;
+        bool sunSetRotation = false;
+        float sunRotationXyzw[4] = { 0.0f, 0.0f, 0.0f, 1.0f };
         if (!ReadRequiredString(doc, "skybox", skybox, error) ||
             !ReadRequiredString(doc, "diffuse", diffuse, error) ||
             !ReadRequiredString(doc, "specular", specular, error) ||
@@ -141,6 +180,15 @@ namespace IsaacLabBridge::Host
             !ReadRgb(doc, "sun_color", sunColor, error) ||
             !ReadRequiredFloat(doc, "sun_intensity", sunIntensity, error))
         {
+            return false;
+        }
+        sunSetRotation = ReadOptionalBool(doc, "sun_set_rotation", false);
+        if (sunSetRotation && !ReadOptionalQuatXyzw(doc, "sun_rotation_xyzw", sunRotationXyzw, error))
+        {
+            if (error.empty())
+            {
+                error = "apply_task_lighting descriptor missing quat sun_rotation_xyzw";
+            }
             return false;
         }
         if (skybox.empty() || diffuse.empty() || specular.empty())
@@ -181,6 +229,13 @@ namespace IsaacLabBridge::Host
             sunId, static_cast<void (AZ::Render::DirectionalLightRequests::*)(float)>(
                        &AZ::Render::DirectionalLightRequests::SetIntensity),
             sunEnabled ? sunIntensity : 0.0f);
+
+        if (sunSetRotation)
+        {
+            const AZ::Quaternion rotation(
+                sunRotationXyzw[0], sunRotationXyzw[1], sunRotationXyzw[2], sunRotationXyzw[3]);
+            AZ::TransformBus::Event(sunId, &AZ::TransformBus::Events::SetWorldRotationQuaternion, rotation);
+        }
 
         AZStd::string liveSky;
         AZ::Render::HDRiSkyboxRequestBus::EventResult(
@@ -233,6 +288,11 @@ namespace IsaacLabBridge::Host
         AZ::Render::DirectionalLightRequestBus::EventResult(
             sunColor, sunId, &AZ::Render::DirectionalLightRequests::GetColor);
 
+        AZ::Transform sunWorld = AZ::Transform::CreateIdentity();
+        AZ::TransformBus::EventResult(sunWorld, sunId, &AZ::TransformBus::Events::GetWorldTM);
+        const AZ::Quaternion sunRotation = sunWorld.GetRotation();
+        const AZ::Vector3 sunDirection = sunWorld.GetBasisY();
+
         rapidjson::StringBuffer buffer;
         rapidjson::Writer<rapidjson::StringBuffer> writer(buffer);
         writer.StartObject();
@@ -255,6 +315,19 @@ namespace IsaacLabBridge::Host
         writer.Double(sunColor.GetR());
         writer.Double(sunColor.GetG());
         writer.Double(sunColor.GetB());
+        writer.EndArray();
+        writer.Key("sun_rotation_xyzw");
+        writer.StartArray();
+        writer.Double(sunRotation.GetX());
+        writer.Double(sunRotation.GetY());
+        writer.Double(sunRotation.GetZ());
+        writer.Double(sunRotation.GetW());
+        writer.EndArray();
+        writer.Key("sun_world_direction");
+        writer.StartArray();
+        writer.Double(sunDirection.GetX());
+        writer.Double(sunDirection.GetY());
+        writer.Double(sunDirection.GetZ());
         writer.EndArray();
         writer.Key("applied_descriptor");
         writer.String(m_taskLightingDescriptor.c_str());
