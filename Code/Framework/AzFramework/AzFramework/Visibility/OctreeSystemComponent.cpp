@@ -63,8 +63,10 @@ namespace AzFramework
     {
         AZ_Assert(entry->m_internalNode == nullptr, "Double-insertion: Insert invoked for an entry already bound to the OctreeScene");
 
-        // If this is not a leaf node, try to insert into the child nodes
-        if (m_children != nullptr)
+        // If this is not a leaf node, try to insert into the child nodes.
+        // Null/invalid Aabb reports Contains() against every node, so descending would
+        // keep selecting child 0 and split forever toward the world minimum corner.
+        if ((m_children != nullptr) && entry->m_boundingVolume.IsValid())
         {
             const AZ::Aabb boundingVolume = entry->m_boundingVolume;
             const uint32_t childCount = GetChildNodeCount();
