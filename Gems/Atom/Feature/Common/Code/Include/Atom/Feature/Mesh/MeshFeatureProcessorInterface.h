@@ -348,6 +348,13 @@ namespace AZ
             virtual void UpdateFallbackPBRMaterialEntry(
                 const MeshInfoHandle handle, AZStd::function<bool(FallbackPBR::MaterialEntry*)> updateFunction) = 0;
             virtual const Data::Instance<RPI::Buffer>& GetFallbackPBRMaterialBuffer() const = 0;
+
+            //! Tags a cloned-environment mesh so tiled tile views can keep only that environment.
+            //! Appended at the end of the interface. Default is a no-op so existing mocks stay valid.
+            //! Shared meshes must not be tagged.
+            virtual void SetEnvironmentId([[maybe_unused]] const MeshHandle& meshHandle, [[maybe_unused]] uint32_t environmentId) {}
+            virtual void ClearEnvironmentId([[maybe_unused]] const MeshHandle& meshHandle) {}
+            virtual uint32_t GetEnvironmentId([[maybe_unused]] const MeshHandle& meshHandle) const { return 0xFFFFFFFFu; }
         };
     } // namespace Render
 } // namespace AZ

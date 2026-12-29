@@ -99,6 +99,11 @@
             "shader": "../Common/MeshMotionVector.shader.template",
             "azsli": "../Common/MeshMotionVector.azsli",
             "tag": "meshMotionVector"
+        },
+        {
+            "shader": "../Common/IdPass.shader.template",
+            "azsli": "../Common/IdPass.azsli",
+            "tag": "isaaclabid"
         }
     ],
     "runtime": {

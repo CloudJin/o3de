@@ -57,13 +57,17 @@ namespace AzFramework
 
     void NonUniformScaleComponent::SetScale(const AZ::Vector3& scale)
     {
-        if (scale.GetMinElement() >= AZ::MinTransformScale && scale.GetMaxElement() <= AZ::MaxTransformScale)
+        // Transform uniform scale stays at AZ::MinTransformScale (1e-2). Mesh
+        // rendering reads this component directly, and millimetre robotics assets
+        // commonly author 0.001. Keep a positive floor so the scale remains invertible.
+        static constexpr float MinNonUniformScale = 1.0e-6f;
+        if (scale.GetMinElement() >= MinNonUniformScale && scale.GetMaxElement() <= AZ::MaxTransformScale)
         {
             m_scale = scale;
         }
         else
         {
-            AZ::Vector3 clampedScale = scale.GetClamp(AZ::Vector3(AZ::MinTransformScale), AZ::Vector3(AZ::MaxTransformScale));
+            AZ::Vector3 clampedScale = scale.GetClamp(AZ::Vector3(MinNonUniformScale), AZ::Vector3(AZ::MaxTransformScale));
             AZ_Warning("Non-uniform Scale Component", false, "SetScale value was clamped from %s to %s for entity %s",
                 AZStd::to_string(scale).c_str(), AZStd::to_string(clampedScale).c_str(), GetEntity()->GetName().c_str());
             m_scale = clampedScale;

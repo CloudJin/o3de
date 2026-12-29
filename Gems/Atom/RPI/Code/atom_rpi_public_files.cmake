@@ -25,6 +25,7 @@ set(FILES
     Include/Atom/RPI.Public/RPIUtils.h
     Include/Atom/RPI.Public/Scene.h
     Include/Atom/RPI.Public/SceneBus.h
+    Include/Atom/RPI.Public/TiledAtlasRegistry.h
     Include/Atom/RPI.Public/View.h
     Include/Atom/RPI.Public/ViewGroup.h
     Include/Atom/RPI.Public/ViewportContext.h
@@ -130,6 +131,7 @@ set(FILES
     Source/RPI.Public/RPISystem.cpp
     Source/RPI.Public/RPIUtils.cpp
     Source/RPI.Public/Scene.cpp
+    Source/RPI.Public/TiledAtlasRegistry.cpp
     Source/RPI.Public/View.cpp
     Source/RPI.Public/ViewGroup.cpp
     Source/RPI.Public/ViewportContext.cpp

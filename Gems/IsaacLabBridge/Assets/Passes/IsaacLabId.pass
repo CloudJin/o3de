@@ -1,0 +1,93 @@
+{
+    "Type": "JsonSerialization",
+    "Version": 1,
+    "ClassName": "PassAsset",
+    "ClassData": {
+        "PassTemplate": {
+            "Name": "IsaacLabIdPassTemplate",
+            "PassClass": "RasterPass",
+            "Slots": [
+                {
+                    "Name": "SkinnedMeshes",
+                    "SlotType": "Input",
+                    "ScopeAttachmentUsage": "InputAssembly"
+                },
+                {
+                    "Name": "IdOutput",
+                    "SlotType": "Output",
+                    "ScopeAttachmentUsage": "RenderTarget",
+                    "LoadStoreAction": {
+                        "ClearValue": {
+                            "Value": [0.0, 0.0, 0.0, 0.0]
+                        },
+                        "LoadAction": "Clear",
+                        "StoreAction": "Store"
+                    }
+                },
+                {
+                    "Name": "IdDepth",
+                    "SlotType": "Output",
+                    "ScopeAttachmentUsage": "DepthStencil",
+                    "LoadStoreAction": {
+                        "ClearValue": {
+                            "Type": "DepthStencil"
+                        },
+                        "LoadAction": "Clear",
+                        "LoadActionStencil": "Clear",
+                        "StoreAction": "DontCare",
+                        "StoreActionStencil": "DontCare"
+                    }
+                }
+            ],
+            "ImageAttachments": [
+                {
+                    "Name": "IdBuffer",
+                    "SizeSource": {
+                        "Source": {
+                            "Pass": "Parent",
+                            "Attachment": "PipelineOutput"
+                        }
+                    },
+                    "ImageDescriptor": {
+                        "Format": "R32_UINT",
+                        "SharedQueueMask": "Graphics"
+                    }
+                },
+                {
+                    "Name": "IdDepthBuffer",
+                    "SizeSource": {
+                        "Source": {
+                            "Pass": "Parent",
+                            "Attachment": "PipelineOutput"
+                        }
+                    },
+                    "ImageDescriptor": {
+                        "Format": "D32_FLOAT",
+                        "SharedQueueMask": "Graphics"
+                    }
+                }
+            ],
+            "Connections": [
+                {
+                    "LocalSlot": "IdOutput",
+                    "AttachmentRef": {
+                        "Pass": "This",
+                        "Attachment": "IdBuffer"
+                    }
+                },
+                {
+                    "LocalSlot": "IdDepth",
+                    "AttachmentRef": {
+                        "Pass": "This",
+                        "Attachment": "IdDepthBuffer"
+                    }
+                }
+            ],
+            "PassData": {
+                "$type": "RasterPassData",
+                "DrawListTag": "isaaclabid",
+                "BindViewSrg": true
+            }
+        }
+    }
+}

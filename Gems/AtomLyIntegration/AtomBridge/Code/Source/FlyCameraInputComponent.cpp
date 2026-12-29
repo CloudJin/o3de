@@ -22,6 +22,7 @@
 #include <AzFramework/Input/Devices/Gamepad/InputDeviceGamepad.h>
 #include <AzFramework/Input/Devices/Mouse/InputDeviceMouse.h>
 #include <AzFramework/Input/Devices/Touch/InputDeviceTouch.h>
+#include <AzFramework/Input/Buses/Requests/InputSystemCursorRequestBus.h>
 
 #include <MathConversion.h>
 
@@ -55,6 +56,20 @@ namespace
     {
         // [GFX TODO] Get Atom test fly cam virtual thumbsticks working on mobile
         // we do not have any 2D drawing capability like IDraw2d in Atom yet
+    }
+
+    //////////////////////////////////////////////////////////////////////////
+    // Fork patch: free-look input only flows while the cursor is intentionally captured
+    // (hidden and constrained to the window), mirroring the isCaptured convention of
+    // AzFramework::CameraInput. A visible cursor marks UI mode: the fly camera must stay
+    // inert so mouse and keys reach the UI instead of moving the camera.
+    bool IsCursorCapturedForFreeLook()
+    {
+        AzFramework::SystemCursorState cursorState = AzFramework::SystemCursorState::Unknown;
+        AzFramework::InputSystemCursorRequestBus::EventResult(
+            cursorState, AzFramework::InputDeviceMouse::Id,
+            &AzFramework::InputSystemCursorRequests::GetSystemCursorState);
+        return cursorState == AzFramework::SystemCursorState::ConstrainedAndHidden;
     }
 }
 
@@ -171,6 +186,15 @@ void FlyCameraInputComponent::OnTick(float deltaTime, AZ::ScriptTimePoint /*time
         return;
     }
 
+    if (!IsCursorCapturedForFreeLook())
+    {
+        // UI mode (cursor visible): drop anything accumulated so far, so releasing the
+        // cursor mid-motion cannot leave the camera drifting on a held key or button.
+        m_movement = ZERO;
+        m_rotation = ZERO;
+        return;
+    }
+
     AZ::Transform worldTransform = AZ::Transform::Identity();
     AZ::TransformBus::EventResult(worldTransform, GetEntityId(), &AZ::TransformBus::Events::GetWorldTM);
 
@@ -200,6 +224,13 @@ bool FlyCameraInputComponent::OnInputChannelEventFiltered(const InputChannel& in
 {
     if (!m_isEnabled)
     {
+        return false;
+    }
+
+    if (!IsCursorCapturedForFreeLook())
+    {
+        // UI mode (cursor visible): the fly camera ignores input; never consume, so the
+        // event keeps flowing to whatever UI is under the cursor.
         return false;
     }
 

@@ -140,6 +140,9 @@ namespace AZ
             void RemoveDeferredMaterialData(MeshFeatureProcessor* meshFeatureProcessor);
             RHI::DrawItemSortKey GetSortKey() const;
             void SetLightingChannelMask(MeshFeatureProcessor* meshFeatureProcessor, uint32_t lightingChannelMask);
+            void SetEnvironmentId(uint32_t environmentId);
+            void ClearEnvironmentId();
+            uint32_t GetEnvironmentId() const;
             void SetMeshLodConfiguration(RPI::Cullable::LodConfiguration meshLodConfig);
             RPI::Cullable::LodConfiguration GetMeshLodConfiguration() const;
             void UpdateDrawPackets(bool forceUpdate = false);
@@ -186,6 +189,7 @@ namespace AZ
             RPI::Scene* m_scene = nullptr;
             RHI::DrawItemSortKey m_sortKey = 0;
             uint32_t m_lightingChannelMask = 1;
+            uint32_t m_environmentId = RPI::Cullable::CullData::SharedEnvironmentId;
 
             TransformServiceFeatureProcessorInterface::ObjectId m_objectId;
             AZ::Uuid m_rayTracingUuid;
@@ -275,6 +279,9 @@ namespace AZ
 
             void SetLightingChannelMask(const MeshHandle& meshHandle, uint32_t lightingChannelMask) override;
             uint32_t GetLightingChannelMask(const MeshHandle& meshHandle) const override;
+            void SetEnvironmentId(const MeshHandle& meshHandle, uint32_t environmentId) override;
+            void ClearEnvironmentId(const MeshHandle& meshHandle) override;
+            uint32_t GetEnvironmentId(const MeshHandle& meshHandle) const override;
 
             void SetMeshLodConfiguration(const MeshHandle& meshHandle, const RPI::Cullable::LodConfiguration& meshLodConfig) override;
             RPI::Cullable::LodConfiguration GetMeshLodConfiguration(const MeshHandle& meshHandle) const override;

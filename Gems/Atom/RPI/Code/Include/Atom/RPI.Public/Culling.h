@@ -75,6 +75,11 @@ namespace AZ
                 //! UUID and type of the component that owns this cullable (optional)
                 AZ::Uuid m_componentUuid = AZ::Uuid::CreateNull();
                 uint32_t m_componentType = 0;
+
+                //! Isaac Lab cloned-environment id for this mesh. SharedEnvironmentId means
+                //! the cullable is not owned by one environment (sky, lights, uncloned statics).
+                static constexpr uint32_t SharedEnvironmentId = 0xFFFFFFFFu;
+                uint32_t m_environmentId = SharedEnvironmentId;
             };
             CullData m_cullData;
 

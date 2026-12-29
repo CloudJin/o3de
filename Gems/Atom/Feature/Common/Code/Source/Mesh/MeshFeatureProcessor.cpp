@@ -608,6 +608,51 @@ namespace AZ
             }
         }
 
+        void ModelDataInstance::SetEnvironmentId(uint32_t environmentId)
+        {
+            m_environmentId = environmentId;
+            m_cullable.m_cullData.m_environmentId = environmentId;
+            if (m_scene)
+            {
+                m_scene->GetCullingScene()->RegisterOrUpdateCullable(m_cullable);
+            }
+        }
+
+        void ModelDataInstance::ClearEnvironmentId()
+        {
+            SetEnvironmentId(RPI::Cullable::CullData::SharedEnvironmentId);
+        }
+
+        uint32_t ModelDataInstance::GetEnvironmentId() const
+        {
+            return m_environmentId;
+        }
+
+        void MeshFeatureProcessor::SetEnvironmentId(const MeshHandle& meshHandle, uint32_t environmentId)
+        {
+            if (meshHandle.IsValid())
+            {
+                ToModelDataInstance(meshHandle).SetEnvironmentId(environmentId);
+            }
+        }
+
+        void MeshFeatureProcessor::ClearEnvironmentId(const MeshHandle& meshHandle)
+        {
+            if (meshHandle.IsValid())
+            {
+                ToModelDataInstance(meshHandle).ClearEnvironmentId();
+            }
+        }
+
+        uint32_t MeshFeatureProcessor::GetEnvironmentId(const MeshHandle& meshHandle) const
+        {
+            if (meshHandle.IsValid())
+            {
+                return ToModelDataInstance(meshHandle).GetEnvironmentId();
+            }
+            return RPI::Cullable::CullData::SharedEnvironmentId;
+        }
+
         uint32_t MeshFeatureProcessor::GetLightingChannelMask(const MeshHandle& meshHandle) const
         {
             if (meshHandle.IsValid())
@@ -2785,6 +2830,7 @@ namespace AZ
             m_cullable.m_cullData.m_visibilityEntry.m_boundingVolume = localAabb.GetTransformedAabb(localToWorld);
             m_cullable.m_cullData.m_visibilityEntry.m_userData = &m_cullable;
             m_cullable.m_cullData.m_entityId = m_descriptor.m_entityId;
+            m_cullable.m_cullData.m_environmentId = m_environmentId;
             if (!r_meshInstancingEnabled)
             {
                 m_cullable.m_cullData.m_visibilityEntry.m_typeFlags = AzFramework::VisibilityEntry::TYPE_RPI_Cullable;

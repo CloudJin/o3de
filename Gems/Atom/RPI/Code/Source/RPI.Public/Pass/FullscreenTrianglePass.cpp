@@ -8,8 +8,13 @@
 
 #include <Atom/RPI.Public/Pass/FullscreenTrianglePass.h>
 #include <Atom/RPI.Public/Pass/PassUtils.h>
+#include <Atom/RPI.Public/RenderPipeline.h>
 #include <Atom/RPI.Public/RPIUtils.h>
 #include <Atom/RPI.Public/Shader/ShaderReloadDebugTracker.h>
+#include <Atom/RPI.Public/TiledAtlasRegistry.h>
+#include <Atom/RPI.Public/View.h>
+
+#include <cstring>
 
 #include <Atom/RPI.Reflect/Pass/FullscreenTrianglePassData.h>
 #include <Atom/RPI.Reflect/Pass/PassTemplate.h>
@@ -212,6 +217,17 @@ namespace AZ
         void FullscreenTrianglePass::InitializeInternal()
         {
             BuildRenderAttachmentConfiguration();
+
+            // m_shader may be null when LoadShader failed (e.g. asset not ready).
+            // Guard before GetSupervariantIndex — previously AV at [rcx+0x220].
+            if (m_shader == nullptr)
+            {
+                AZ_Error("PassSystem", false, "[FullscreenTrianglePass '%s']: Shader not loaded!",
+                    GetPathName().GetCStr());
+                RenderPass::InitializeInternal();
+                return;
+            }
+
             if (m_shader->GetSupervariantIndex() != m_shader->GetAsset()->GetSupervariantIndex(GetSuperVariantName()))
             {
                 LoadShader();
@@ -312,6 +328,61 @@ namespace AZ
         void FullscreenTrianglePass::BuildCommandListInternal(const RHI::FrameGraphExecuteContext& context)
         {
             RHI::CommandList* commandList = context.GetCommandList();
+
+            // Product tiled path for SkyBox and CameraMotionVector: per-tile viewport +
+            // scissor + View SRG. Full-atlas viewport with scissor-only maps NDC across the
+            // whole atlas, so same-orientation tile cameras (phase-1 multi-env back) become
+            // four quadrants of one continuous sky. CameraMotionVector likewise needs each
+            // tile's own previous/current view-projection (stored on that tile View); a single
+            // default View SRG would mix matrices across env cameras. Match RasterPass: remap
+            // full NDC into each tile. CameraMotionVector.azsl loads m_depthStencil using
+            // SV_Position (exact atlas texel) so no per-tile PassSrg constant mutation is
+            // needed in the Execute phase.
+            TiledAtlasEntry atlas;
+            const char* pathC = GetPathName().GetCStr();
+            const bool isCameraMotion = pathC != nullptr && strstr(pathC, "CameraMotionVector") != nullptr;
+            const bool tiledFullscreenViewSrg =
+                m_pipeline != nullptr &&
+                pathC != nullptr &&
+                (strstr(pathC, "SkyBox") != nullptr || isCameraMotion) &&
+                TiledAtlasRegistry::Instance().TryGetByPipeline(m_pipeline, atlas) &&
+                atlas.m_tileCount > 0 &&
+                atlas.m_cols > 0 &&
+                atlas.m_tileWidth > 0 &&
+                atlas.m_tileHeight > 0 &&
+                atlas.m_tileViews.size() >= atlas.m_tileCount;
+
+            if (tiledFullscreenViewSrg)
+            {
+                for (uint32_t tile = 0; tile < atlas.m_tileCount; ++tile)
+                {
+                    ViewPtr tileView = atlas.m_tileViews[tile];
+                    if (!tileView)
+                    {
+                        continue;
+                    }
+                    const uint32_t col = tile % atlas.m_cols;
+                    const uint32_t row = tile / atlas.m_cols;
+                    const int x0 = static_cast<int>(col * atlas.m_tileWidth);
+                    const int y0 = static_cast<int>(row * atlas.m_tileHeight);
+                    const int x1 = x0 + static_cast<int>(atlas.m_tileWidth);
+                    const int y1 = y0 + static_cast<int>(atlas.m_tileHeight);
+
+                    if (m_flags.m_bindViewSrg)
+                    {
+                        BindSrg(tileView->GetRHIShaderResourceGroup());
+                    }
+                    SetSrgsForDraw(context);
+                    commandList->SetViewport(RHI::Viewport(
+                        static_cast<float>(x0),
+                        static_cast<float>(x1),
+                        static_cast<float>(y0),
+                        static_cast<float>(y1)));
+                    commandList->SetScissor(RHI::Scissor(x0, y0, x1, y1));
+                    commandList->Submit(m_item.GetDeviceDrawItem(context.GetDeviceIndex()));
+                }
+                return;
+            }
 
             SetSrgsForDraw(context);
 

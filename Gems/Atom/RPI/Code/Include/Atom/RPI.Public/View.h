@@ -200,6 +200,13 @@ namespace AZ
             //! Accessors for shadow pass render pipeline id.
             void SetShadowPassRenderPipelineId(const RenderPipelineId renderPipelineId);
             RenderPipelineId GetShadowPassRenderPipelineId() const;
+
+            //! Isaac Lab tiled tile views set the environment they belong to.
+            //! Views without this id keep the previous cull visibility (serial path).
+            void SetIsaacLabEnvironmentId(uint32_t environmentId);
+            void ClearIsaacLabEnvironmentId();
+            bool HasIsaacLabEnvironmentId() const;
+            uint32_t GetIsaacLabEnvironmentId() const;
             
         private:
             View() = delete;
@@ -292,6 +299,14 @@ namespace AZ
 
             // Get the render pipeline id associated with this view if used as a shadow light view.
             RenderPipelineId m_shadowPassRenderpipelineId;
+
+            // Seeded on the first UpdateSrg() call so frame 0 uses current matrices as previous
+            // rather than uninitialized or pre-camera-setup matrices. Sits in existing tail
+            // padding of the 16-byte-aligned View (offset 4440 within sizeof(View) == 4448).
+            bool m_hasPreviousMatrices = false;
+
+            bool m_hasIsaacLabEnvironmentId = false;
+            uint32_t m_isaacLabEnvironmentId = 0;
         };
 
         AZ_DEFINE_ENUM_BITWISE_OPERATORS(View::UsageFlags);

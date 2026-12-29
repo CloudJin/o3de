@@ -11,6 +11,8 @@
 #include <Atom/RHI/RHISystemInterface.h>
 #include <Atom/RHI/DeviceStreamingImagePool.h>
 #include <AzCore/Component/TickBus.h>
+#include <cstdlib>
+#include <cstdio>
 #include <AzCore/std/containers/vector.h>
 #include <AzCore/std/smart_ptr/make_shared.h>
 #include <RHI/AsyncUploadQueue.h>
@@ -57,6 +59,27 @@ namespace AZ
         {
             m_asyncWaitQueue.ShutDown();
             m_callbackList.clear();
+        }
+
+
+        namespace
+        {
+            bool IsaacLabNonReleaseCloseDestroyAllAsyncUploadArmed()
+            {
+                // NONRELEASE_CLOSE_DESTROY_ALL_ASYNCUPLOAD_ARM_V1: true AsyncUploadQueue touch.
+#pragma warning(push)
+#pragma warning(disable: 4996)
+                const char* v = std::getenv("ISAACLAB_NR_CLOSE_DESTROY_ALL_ASYNCUPLOAD");
+#pragma warning(pop)
+                return v && v[0] == '1';
+            }
+            void IsaacLabNrAuqSkipEvidence()
+            {
+                FILE* f = nullptr;
+                if (fopen_s(&f, R"(C:\Users\cloud.jin\Workspace\tmp\ptc76_nr_close_destroy_all_auq_skip.txt)", "a") != 0 || !f) { return; }
+                fprintf(f, "NONRELEASE_CLOSE_DESTROY_ALL_ASYNCUPLOAD_ARM_V1: AsyncUploadQueue::QueueUpload skip TickBus::QueueFunction (gate armed)\n");
+                fflush(f); fclose(f);
+            }
         }
 
         RHI::AsyncWorkHandle AsyncUploadQueue::QueueUpload(const RHI::DeviceBufferStreamRequest& request)
@@ -430,7 +453,19 @@ namespace AZ
                         // We could just add a lambda that calls the request.m_completeCallback() but that could create a crash
                         // if the image is destroyed before the callback is triggered from the TickBus. Because of this we save the callbacks in this
                         // class and when and image is destroy, we just execute any pending callback for that image.
-                        AZ::TickBus::QueueFunction([this, uploadHandle]() { ProcessCallback(uploadHandle); });
+                        if (IsaacLabNonReleaseCloseDestroyAllAsyncUploadArmed())
+                        {
+                            AZ_Printf(
+                                "RHI",
+                                "NONRELEASE_CLOSE_DESTROY_ALL_ASYNCUPLOAD_ARM_V1: AsyncUploadQueue::QueueUpload "
+                                "skip TickBus::QueueFunction (gate armed)\n");
+                            IsaacLabNrAuqSkipEvidence();
+                            ProcessCallback(uploadHandle);
+                        }
+                        else
+                        {
+                            AZ::TickBus::QueueFunction([this, uploadHandle]() { ProcessCallback(uploadHandle); });
+                        }
                     }
                 }
             };

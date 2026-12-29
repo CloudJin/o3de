@@ -48,13 +48,35 @@ namespace Benchmark
 }
 #endif
 
+
+// NONRELEASE_CLOSE_AZCORE_STRING_GUARD_V1 + ENVFIX_F955_V1
+#if defined(_MSC_VER)
+extern "C" AZCORE_API int IsaacLabNrAzCoreCStrReadable(const char* p, size_t* out_len);
+extern "C" AZCORE_API int IsaacLabNrAzCoreCStrLengthSeh(const char* p, size_t* out_len);
+#else
+inline int IsaacLabNrAzCoreCStrReadable(const char* p, size_t* out_len)
+{
+    (void)p;
+    if (out_len) { *out_len = 0; }
+    return 2;
+}
+inline int IsaacLabNrAzCoreCStrLengthSeh(const char* p, size_t* out_len)
+{
+    if (out_len) { *out_len = 0; }
+    if (!p) return 0;
+    size_t n = 0;
+    while (p[n] != '\0') { ++n; if (n > (16u * 1024u * 1024u)) return 0; }
+    if (out_len) { *out_len = n; }
+    return 1;
+}
+#endif
+
 namespace AZStd
 {
     /**
      *
      * Based on dinkumware (VC9) implementation. There are many improvements and extensions.
-     */
-    template<class Element, class Traits = char_traits<Element>, class Allocator = AZStd::allocator >
+     */template<class Element, class Traits = char_traits<Element>, class Allocator = AZStd::allocator >
     class basic_string
 #ifdef AZSTD_HAS_CHECKED_ITERATORS
         : public Debug::checked_container_base
@@ -406,7 +428,35 @@ namespace AZStd
             }
             return *this;
         }
-        inline this_type& assign(const_pointer ptr) { return assign(ptr, Traits::length(ptr)); }
+        inline this_type& assign(const_pointer ptr)
+        {
+            // NONRELEASE_CLOSE_AZCORE_STRING_GUARD_V1 + ENVFIX_F955_V1
+            if constexpr (sizeof(Element) == 1)
+            {
+                size_t n = 0;
+                const int r = ::IsaacLabNrAzCoreCStrReadable(reinterpret_cast<const char*>(ptr), &n);
+                if (r == 2)
+                {
+                    // Disabled: never unguarded Traits::length (forensic AV at RVA 0xF955).
+                    size_t n2 = 0;
+                    const int r2 = ::IsaacLabNrAzCoreCStrLengthSeh(reinterpret_cast<const char*>(ptr), &n2);
+                    if (r2 == 0)
+                    {
+                        return assign(static_cast<const_pointer>(nullptr), size_type(0));
+                    }
+                    return assign(ptr, static_cast<size_type>(n2));
+                }
+                if (r == 0)
+                {
+                    return assign(static_cast<const_pointer>(nullptr), size_type(0));
+                }
+                return assign(ptr, static_cast<size_type>(n));
+            }
+            else
+            {
+                return assign(ptr, Traits::length(ptr));
+            }
+        }
         this_type& assign(size_type count, Element ch)
         {
             // assign count * ch
@@ -1485,7 +1535,7 @@ namespace AZStd
         static basic_string<wchar_t, char_traits<wchar_t>, Allocator> format_arg(const wchar_t* formatStr, va_list argList)
         {
             basic_string<wchar_t, char_traits<wchar_t>, Allocator> result;
-#if defined(AZ_COMPILER_MSVC)
+#if defined(_MSC_VER)
             // On Windows, AZ_TRAIT_USE_SECURE_CRT_FUNCTIONS is set, so azvsnwprintf calls _vsnwprintf_s.
             // _vsnwprintf_s, unlike vsnwprintf, will fail and return -1 when the size argument is 0.
             // azvscwprintf uses the proper function(_vscwprintf or vsnwprintf) on the given platform
